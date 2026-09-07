@@ -710,6 +710,37 @@ def solve_roster(df, num_days, start_date, debug_flags):
 # 3. STREAMLIT USER INTERFACE
 # ----------------------------------------
 st.set_page_config(layout="wide", page_title="Ward Rostering Engine")
+
+def check_password():
+    # 1. CHANGE YOUR PASSWORD HERE
+    APP_PASSWORD = "BuyMichaelCoffee" 
+
+    def password_entered():
+        if st.session_state["password"] == APP_PASSWORD:
+            st.session_state["password_correct"] = True
+            del st.session_state["password"]  # Don't keep the password in memory
+        else:
+            st.session_state["password_correct"] = False
+
+    if "password_correct" not in st.session_state:
+        # First run, show input for password
+        st.title("🔒 Ward Rostering Engine")
+        st.text_input("Please enter the password to access the engine:", type="password", on_change=password_entered, key="password")
+        return False
+    elif not st.session_state["password_correct"]:
+        # Password incorrect, show error
+        st.title("🔒 Ward Rostering Engine")
+        st.text_input("Please enter the password to access the engine:", type="password", on_change=password_entered, key="password")
+        st.error("🚨 Incorrect password. Please try again.")
+        return False
+    else:
+        # Password correct
+        return True
+
+# Stop the app from loading the rest of the code if the password is wrong
+if not check_password():
+    st.stop()
+
 st.title("Automated Ward Rostering Engine")
 
 conn = st.connection("gsheets", type=GSheetsConnection)
