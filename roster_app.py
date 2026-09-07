@@ -713,7 +713,7 @@ st.set_page_config(layout="wide", page_title="Ward Rostering Engine")
 
 def check_password():
     # 1. CHANGE YOUR PASSWORD HERE
-    APP_PASSWORD = "BuyMichaelCoffee" 
+    APP_PASSWORD = st.secrets["app_password"] 
 
     def password_entered():
         if st.session_state["password"] == APP_PASSWORD:
