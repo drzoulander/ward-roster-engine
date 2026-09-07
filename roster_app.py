@@ -862,8 +862,22 @@ with st.sidebar:
     }
 
 st.subheader("Staff Pool Management")
+
+# Define the visual order of columns (Core inputs left, rare inputs far right)
+optimal_column_order = [
+    "ID", "Role", "EFT", "Gender", "Night_Pool", 
+    "Prior_Consecutive_Days", "Last_Shift_Type", 
+    "Entire_Roster_Leave", "Approved_Leave_Days", "Requested_RDOs", 
+    "PD_Leave_Days", "Study_Leave_Days", "External_Working_Days", 
+    "W1_Preferences", "W2_Preferences", "Unavailable_DOW", 
+    "Secondary_Role", "Secondary_EFT", "Prefer_Not_In_Charge",
+    # --- RARELY USED MOVED TO FAR RIGHT ---
+    "Allow_Fragmented_Shifts", "No_AM_DOW", "No_PM_DOW", "Preferred_Shift"
+]
+
 edited_df = st.data_editor(
     st.session_state.staff_df, num_rows="dynamic", use_container_width=True,
+    column_order=optimal_column_order,
     column_config={
         "Night_Pool": st.column_config.CheckboxColumn("Night Pool?", default=False),
         "Prefer_Not_In_Charge": st.column_config.CheckboxColumn("Prefer Not In Charge", default=False),
