@@ -2,10 +2,12 @@ import streamlit as st
 import pandas as pd
 import os
 import re
+import html
 import datetime
 import holidays
 import math
 import io
+import altair as alt
 from ortools.sat.python import cp_model
 from streamlit_gsheets import GSheetsConnection
 
@@ -2014,10 +2016,396 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
 
 
 # ----------------------------------------
-# 3. STREAMLIT USER INTERFACE
+# 3. STREAMLIT USER INTERFACE ("1 East Roster Engine")
 # ----------------------------------------
+def inject_custom_css():
+    """Inject clean clinical teal & slate design system CSS."""
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+        html, body, [class*="css"] {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        }
+
+        /* Clean up default Streamlit chrome while keeping sidebar toggle accessible */
+        #MainMenu {visibility: hidden;}
+        footer {visibility: hidden;}
+        .stDeployButton {display: none;}
+        header[data-testid="stHeader"] {
+            background: rgba(248, 250, 252, 0.85);
+            backdrop-filter: blur(8px);
+        }
+
+        .block-container {
+            padding-top: 1.5rem !important;
+            padding-bottom: 3rem !important;
+            max-width: 1480px;
+        }
+
+        /* Sidebar refinement */
+        section[data-testid="stSidebar"] {
+            background-color: #FFFFFF;
+            border-right: 1px solid #E2E8F0;
+        }
+        section[data-testid="stSidebar"] .block-container {
+            padding-top: 1.25rem !important;
+        }
+
+        /* Branded Login Card */
+        .login-card {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-top: 4px solid #0F766E;
+            border-radius: 14px;
+            padding: 2rem 2rem 1.4rem 2rem;
+            box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.06), 0 4px 10px -6px rgba(15, 23, 42, 0.04);
+            text-align: center;
+            margin-top: 3rem;
+            margin-bottom: 1rem;
+        }
+        .login-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 52px;
+            height: 52px;
+            border-radius: 14px;
+            background: linear-gradient(135deg, #0F766E, #14B8A6);
+            color: #FFFFFF;
+            font-size: 1.4rem;
+            font-weight: 700;
+            margin-bottom: 0.75rem;
+            box-shadow: 0 6px 14px rgba(15, 118, 110, 0.25);
+        }
+        .login-title {
+            font-size: 1.55rem;
+            font-weight: 700;
+            color: #0F172A;
+            margin: 0;
+            letter-spacing: -0.02em;
+        }
+        .login-subtitle {
+            font-size: 0.9rem;
+            color: #64748B;
+            margin: 0.35rem 0 0 0;
+        }
+
+        /* Top Branded Header Bar */
+        .east-header {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-left: 5px solid #0F766E;
+            border-radius: 12px;
+            padding: 1.1rem 1.4rem;
+            margin-bottom: 1.15rem;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.85rem;
+        }
+        .east-brand {
+            display: flex;
+            align-items: center;
+            gap: 0.85rem;
+        }
+        .east-logo {
+            width: 42px;
+            height: 42px;
+            border-radius: 10px;
+            background: linear-gradient(135deg, #0F766E, #0D9488);
+            color: #FFFFFF;
+            font-weight: 700;
+            font-size: 1.05rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            letter-spacing: -0.02em;
+            flex-shrink: 0;
+            box-shadow: 0 4px 10px rgba(15, 118, 110, 0.22);
+        }
+        .east-title {
+            font-size: 1.45rem;
+            font-weight: 700;
+            color: #0F172A;
+            margin: 0;
+            line-height: 1.2;
+            letter-spacing: -0.02em;
+        }
+        .east-subtitle {
+            font-size: 0.84rem;
+            color: #64748B;
+            margin: 0.15rem 0 0 0;
+        }
+        .east-pills {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 0.5rem;
+        }
+        .status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            padding: 0.32rem 0.72rem;
+            border-radius: 9999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            border: 1px solid transparent;
+            white-space: nowrap;
+        }
+        .pill-neutral { background: #F1F5F9; color: #334155; border-color: #E2E8F0; }
+        .pill-teal { background: #F0FDFA; color: #0F766E; border-color: #99F6E4; }
+        .pill-amber { background: #FFFBEB; color: #B45309; border-color: #FDE68A; }
+        .pill-green { background: #F0FDF4; color: #15803D; border-color: #BBF7D0; }
+
+        /* KPI Capacity Cards */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 0.9rem;
+            margin-bottom: 1rem;
+        }
+        @media (max-width: 960px) {
+            .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        .kpi-card {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 12px;
+            padding: 0.95rem 1.1rem;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+        }
+        .kpi-label {
+            font-size: 0.76rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: #64748B;
+            margin-bottom: 0.3rem;
+        }
+        .kpi-value-row {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 0.5rem;
+        }
+        .kpi-value {
+            font-size: 1.55rem;
+            font-weight: 700;
+            color: #0F172A;
+            letter-spacing: -0.02em;
+            line-height: 1.15;
+        }
+        .kpi-sub {
+            font-size: 0.78rem;
+            font-weight: 600;
+            padding: 0.14rem 0.5rem;
+            border-radius: 9999px;
+        }
+        .kpi-sub-ok { background: #ECFDF5; color: #047857; }
+        .kpi-sub-warn { background: #FFFBEB; color: #B45309; }
+        .kpi-sub-err { background: #FFF1F2; color: #BE123C; }
+        .kpi-sub-muted { background: #F1F5F9; color: #475569; }
+        .kpi-bar-track {
+            width: 100%;
+            height: 6px;
+            background: #E2E8F0;
+            border-radius: 9999px;
+            overflow: hidden;
+            margin-top: 0.6rem;
+        }
+        .kpi-bar-fill {
+            height: 100%;
+            border-radius: 9999px;
+            transition: width 0.25s ease;
+        }
+        .kpi-foot {
+            font-size: 0.76rem;
+            color: #64748B;
+            margin-top: 0.35rem;
+        }
+
+        /* Section headers */
+        .section-heading {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin: 0.35rem 0 0.65rem 0;
+        }
+        .section-heading h3 {
+            font-size: 1.1rem;
+            font-weight: 700;
+            color: #0F172A;
+            margin: 0;
+        }
+
+        /* Refined Buttons */
+        div.stButton > button, div.stDownloadButton > button {
+            border-radius: 8px;
+            font-weight: 600;
+            padding: 0.48rem 1rem;
+            transition: all 0.15s ease;
+        }
+        div.stButton > button[kind="primary"] {
+            background-color: #0F766E;
+            border-color: #0F766E;
+            box-shadow: 0 2px 6px rgba(15, 118, 110, 0.25);
+        }
+        div.stButton > button[kind="primary"]:hover {
+            background-color: #115E59;
+            border-color: #115E59;
+        }
+
+        /* Clean Tabs */
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 0.35rem;
+            border-bottom: 1px solid #E2E8F0;
+        }
+        .stTabs [data-baseweb="tab"] {
+            border-radius: 8px 8px 0 0;
+            padding: 0.5rem 1rem;
+            font-weight: 600;
+            font-size: 0.88rem;
+            color: #475569;
+        }
+        .stTabs [aria-selected="true"] {
+            color: #0F766E !important;
+        }
+
+        /* Color-coded Visual Roster Table */
+        .roster-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.45rem;
+            align-items: center;
+            margin-bottom: 0.65rem;
+            font-size: 0.76rem;
+            color: #475569;
+        }
+        .roster-scroll {
+            max-height: 620px;
+            overflow: auto;
+            border: 1px solid #CBD5E1;
+            border-radius: 10px;
+            background: #FFFFFF;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+        }
+        table.roster-table {
+            border-collapse: separate;
+            border-spacing: 0;
+            width: max-content;
+            min-width: 100%;
+            font-size: 0.79rem;
+        }
+        table.roster-table th {
+            position: sticky;
+            top: 0;
+            z-index: 4;
+            background: #0F172A;
+            color: #F8FAFC;
+            font-weight: 600;
+            text-align: center;
+            padding: 0.55rem 0.5rem;
+            border-bottom: 1px solid #334155;
+            border-right: 1px solid #1E293B;
+            white-space: nowrap;
+        }
+        table.roster-table th.col-weekend {
+            background: #1E3A5F;
+        }
+        table.roster-table th.col-ph {
+            background: #7C2D12;
+        }
+        table.roster-table th.sticky-col-1,
+        table.roster-table td.sticky-col-1 {
+            position: sticky;
+            left: 0;
+            z-index: 3;
+            min-width: 138px;
+            max-width: 165px;
+            text-align: left;
+            padding-left: 0.7rem;
+            font-weight: 600;
+            border-right: 1px solid #E2E8F0;
+        }
+        table.roster-table th.sticky-col-2,
+        table.roster-table td.sticky-col-2 {
+            position: sticky;
+            left: 138px;
+            z-index: 3;
+            min-width: 112px;
+            max-width: 130px;
+            text-align: left;
+            color: #475569;
+            font-size: 0.75rem;
+            border-right: 2px solid #CBD5E1;
+        }
+        table.roster-table th.sticky-col-1,
+        table.roster-table th.sticky-col-2 {
+            z-index: 6;
+            color: #F8FAFC;
+        }
+        table.roster-table td {
+            padding: 0.36rem 0.4rem;
+            border-bottom: 1px solid #EEF2F6;
+            border-right: 1px solid #F1F5F9;
+            text-align: center;
+            background: #FFFFFF;
+            white-space: nowrap;
+        }
+        table.roster-table tr:hover td {
+            background-color: #F8FAFC;
+        }
+        table.roster-table tr.row-total td {
+            background: #F1F5F9;
+            font-weight: 700;
+            color: #0F172A;
+            border-bottom: 1px solid #CBD5E1;
+        }
+        table.roster-table tr.row-agency td {
+            background: #F8FAFC;
+            font-weight: 600;
+            border-top: 1px solid #CBD5E1;
+        }
+        table.roster-table td.col-weekend-cell {
+            background-color: #FAFBFD;
+        }
+
+        /* Shift Pills */
+        .sp {
+            display: inline-block;
+            padding: 0.16rem 0.48rem;
+            border-radius: 6px;
+            font-weight: 600;
+            font-size: 0.74rem;
+            line-height: 1.25;
+            border: 1px solid transparent;
+        }
+        .sp-am { background: #E0F2FE; color: #0369A1; border-color: #BAE6FD; }
+        .sp-pm { background: #FEF3C7; color: #B45309; border-color: #FDE68A; }
+        .sp-night { background: #E0E7FF; color: #3730A3; border-color: #C7D2FE; }
+        .sp-ldr { box-shadow: inset 0 0 0 1.5px #0F766E; }
+        .sp-leave { background: #F1F5F9; color: #64748B; border-color: #E2E8F0; font-weight: 500; }
+        .sp-pd { background: #ECFDF5; color: #047857; border-color: #A7F3D0; }
+        .sp-study { background: #F5F3FF; color: #6D28D9; border-color: #DDD6FE; }
+        .sp-ext { background: #ECFEFF; color: #0E7490; border-color: #A5F3FC; }
+        .sp-short { background: #FFE4E6; color: #BE123C; border-color: #FECDD3; }
+        .sp-over { background: #FFEDD5; color: #C2410C; border-color: #FED7AA; }
+        .sp-ok { background: #DCFCE7; color: #15803D; border-color: #BBF7D0; }
+        .sp-warn { background: #FEF2F2; color: #B91C1C; border-color: #FCA5A5; }
+        .sp-empty { color: #CBD5E1; font-size: 0.72rem; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def check_password():
-    # 1. CHANGE YOUR PASSWORD HERE
+    # Password stored securely in st.secrets["app_password"]
     APP_PASSWORD = st.secrets["app_password"]
 
     def password_entered():
@@ -2027,30 +2415,546 @@ def check_password():
         else:
             st.session_state["password_correct"] = False
 
-    if "password_correct" not in st.session_state:
-        # First run, show input for password
-        st.title("🔒 Ward Rostering Engine")
-        st.text_input(
-            "Please enter the password to access the engine:",
-            type="password",
-            on_change=password_entered,
-            key="password",
-        )
-        return False
-    elif not st.session_state["password_correct"]:
-        # Password incorrect, show error
-        st.title("🔒 Ward Rostering Engine")
-        st.text_input(
-            "Please enter the password to access the engine:",
-            type="password",
-            on_change=password_entered,
-            key="password",
-        )
-        st.error("🚨 Incorrect password. Please try again.")
-        return False
-    else:
-        # Password correct
+    if st.session_state.get("password_correct"):
         return True
+
+    _, center_col, _ = st.columns([1.2, 1.6, 1.2])
+    with center_col:
+        st.markdown(
+            """
+            <div class="login-card">
+                <div class="login-badge">1E</div>
+                <h1 class="login-title">1 East Roster Engine</h1>
+                <p class="login-subtitle">Clinical Ward Scheduling &amp; Capacity Portal</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.text_input(
+            "Ward Access Password",
+            type="password",
+            placeholder="Enter password and press Enter...",
+            on_change=password_entered,
+            key="password",
+        )
+        if st.session_state.get("password_correct") is False:
+            st.error("🚨 Incorrect password. Please try again.")
+    return False
+
+
+def count_pending_edits(fortnight_state, profile_state):
+    """Count unsaved cell edits, row additions, and row deletions across both tabs."""
+    f_state = fortnight_state or {}
+    p_state = profile_state or {}
+    f_cells = sum(len(changes) for changes in f_state.get("edited_rows", {}).values())
+    p_cells = sum(len(changes) for changes in p_state.get("edited_rows", {}).values())
+    added = len(p_state.get("added_rows", []))
+    deleted = len(p_state.get("deleted_rows", []))
+    return f_cells + p_cells + added + deleted
+
+
+def render_app_header(start_date, roster_days, is_cloud_connected, pending_edits):
+    end_date = start_date + datetime.timedelta(days=roster_days - 1)
+    date_label = f"{start_date.strftime('%d %b')} – {end_date.strftime('%d %b %Y')} ({roster_days}d)"
+    cloud_cls = "pill-teal" if is_cloud_connected else "pill-amber"
+    cloud_txt = "☁️ Google Sheets Synced" if is_cloud_connected else "🧪 Local Demo Data"
+
+    if pending_edits > 0:
+        edit_cls = "pill-amber"
+        edit_txt = f"● {pending_edits} unsaved edit{'s' if pending_edits != 1 else ''}"
+    else:
+        edit_cls = "pill-green"
+        edit_txt = "✓ No unsaved edits"
+
+    st.markdown(
+        f"""
+        <div class="east-header">
+            <div class="east-brand">
+                <div class="east-logo">1E</div>
+                <div>
+                    <h1 class="east-title">1 East Roster Engine</h1>
+                    <p class="east-subtitle">Automated Clinical Nursing Roster &amp; Ward Capacity Planner</p>
+                </div>
+            </div>
+            <div class="east-pills">
+                <span class="status-pill pill-neutral">📅 {html.escape(date_label)}</span>
+                <span class="status-pill {cloud_cls}">{cloud_txt}</span>
+                <span class="status-pill {edit_cls}">{edit_txt}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_capacity_dashboard(live_df, debug_flags):
+    """Render visual KPI cards with progress bars and over-contracted guidance."""
+    def parse_days_length(day_string):
+        if pd.isna(day_string) or str(day_string).strip() == "" or str(day_string).strip().lower() == "nan":
+            return 0
+        try:
+            return len([int(x.strip()) - 1 for x in str(day_string).split(",") if x.strip() != ""])
+        except ValueError:
+            return 0
+
+    total_day_shifts_needed = 0
+    total_night_shifts_needed = 0
+    total_night_eft = 0.0
+    active_staff_count = 0
+    full_leave_count = 0
+
+    for _, row in live_df.iterrows():
+        if row["Entire_Roster_Leave"]:
+            full_leave_count += 1
+            continue
+        active_staff_count += 1
+
+        primary_eft = float(row["EFT"])
+        secondary_eft = float(row["Secondary_EFT"]) if str(row.get("Secondary_Role", "None")) != "None" else 0.0
+        total_eft = primary_eft + secondary_eft
+
+        if row["Night_Pool"]:
+            total_night_eft += total_eft
+            shift_len = 10.0
+        else:
+            shift_len = 8.0
+
+        base_shifts_raw = (total_eft * 80.0) / shift_len
+        base_shifts_rounded = math.ceil(base_shifts_raw)
+
+        valid_leave = parse_days_length(row["Approved_Leave_Days"])
+        pd_leave = parse_days_length(row["PD_Leave_Days"])
+        study_leave_new = parse_days_length(row["Study_Leave_Days"])
+
+        fraction = max(0.0, (14 - valid_leave) / 14)
+        clinical = int(math.floor(base_shifts_rounded * fraction + 0.5))
+        target = max(0, clinical - pd_leave - study_leave_new)
+
+        if row["Night_Pool"]:
+            total_night_shifts_needed += target
+        else:
+            total_day_shifts_needed += target
+
+    overflow_on = bool(debug_flags.get("allow_ceiling_overflow", False))
+    day_capacity = 168 if overflow_on else 140
+    night_capacity = 70 if overflow_on else 56
+
+    day_pct = min(100, int(round((total_day_shifts_needed / day_capacity) * 100))) if day_capacity else 0
+    night_pct = min(100, int(round((total_night_shifts_needed / night_capacity) * 100))) if night_capacity else 0
+
+    day_rem = day_capacity - total_day_shifts_needed
+    night_rem = night_capacity - total_night_shifts_needed
+
+    day_color = "#E11D48" if day_rem < 0 else ("#D97706" if day_rem <= 6 else "#0F766E")
+    day_badge_cls = "kpi-sub-err" if day_rem < 0 else ("kpi-sub-warn" if day_rem <= 6 else "kpi-sub-ok")
+    day_badge_txt = f"{abs(day_rem)} over cap" if day_rem < 0 else f"{day_rem} open slots"
+
+    night_color = "#E11D48" if night_rem < 0 else ("#D97706" if night_rem <= 4 else "#0F766E")
+    night_badge_cls = "kpi-sub-err" if night_rem < 0 else ("kpi-sub-warn" if night_rem <= 4 else "kpi-sub-ok")
+    night_badge_txt = f"{abs(night_rem)} over cap" if night_rem < 0 else f"{night_rem} open slots"
+
+    if total_night_eft > 6.3:
+        eft_status, eft_cls, eft_color = "Optimal", "kpi-sub-ok", "#0F766E"
+    elif total_night_eft >= 5.5:
+        eft_status, eft_cls, eft_color = "Borderline", "kpi-sub-warn", "#D97706"
+    else:
+        eft_status, eft_cls, eft_color = "Critical Shortage", "kpi-sub-err", "#E11D48"
+    eft_pct = min(100, int(round((total_night_eft / 7.0) * 100)))
+
+    total_staff = len(live_df)
+    active_pct = int(round((active_staff_count / total_staff) * 100)) if total_staff else 0
+    cap_tag = " (+1 Overflow Cap)" if overflow_on else " (Standard Cap)"
+
+    st.markdown(
+        f"""
+        <div class="kpi-grid">
+            <div class="kpi-card">
+                <div class="kpi-label">Day Shifts Contracted</div>
+                <div class="kpi-value-row">
+                    <span class="kpi-value">{total_day_shifts_needed} <span style="font-size:0.95rem;color:#94A3B8;font-weight:500;">/ {day_capacity}</span></span>
+                    <span class="kpi-sub {day_badge_cls}">{day_badge_txt}</span>
+                </div>
+                <div class="kpi-bar-track"><div class="kpi-bar-fill" style="width:{day_pct}%;background:{day_color};"></div></div>
+                <div class="kpi-foot">Fortnight AM + PM capacity{cap_tag}</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Night Shifts Contracted</div>
+                <div class="kpi-value-row">
+                    <span class="kpi-value">{total_night_shifts_needed} <span style="font-size:0.95rem;color:#94A3B8;font-weight:500;">/ {night_capacity}</span></span>
+                    <span class="kpi-sub {night_badge_cls}">{night_badge_txt}</span>
+                </div>
+                <div class="kpi-bar-track"><div class="kpi-bar-fill" style="width:{night_pct}%;background:{night_color};"></div></div>
+                <div class="kpi-foot">Fortnight Night capacity{cap_tag}</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Night Pool Capacity</div>
+                <div class="kpi-value-row">
+                    <span class="kpi-value">{total_night_eft:.2f} <span style="font-size:0.95rem;color:#94A3B8;font-weight:500;">EFT</span></span>
+                    <span class="kpi-sub {eft_cls}">{eft_status}</span>
+                </div>
+                <div class="kpi-bar-track"><div class="kpi-bar-fill" style="width:{eft_pct}%;background:{eft_color};"></div></div>
+                <div class="kpi-foot">Target &gt; 6.30 EFT for safe weekend cover</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Active Ward Pool</div>
+                <div class="kpi-value-row">
+                    <span class="kpi-value">{active_staff_count} <span style="font-size:0.95rem;color:#94A3B8;font-weight:500;">/ {total_staff}</span></span>
+                    <span class="kpi-sub kpi-sub-muted">{full_leave_count} full leave</span>
+                </div>
+                <div class="kpi-bar-track"><div class="kpi-bar-fill" style="width:{active_pct}%;background:#0284C7;"></div></div>
+                <div class="kpi-foot">Staff participating in current fortnight</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if total_day_shifts_needed > 140 or total_night_shifts_needed > 56:
+        if not overflow_on:
+            st.warning(
+                "⚠️ **Ward Over-Contracted:** Contracted shifts exceed the standard ward cap (140 Day / 56 Night). "
+                "Select **\"Over-Contracted (+1 Overflow)\"** under **Operating Mode** (or tick **\"Allow +1 Shift Overflow\"**) "
+                "in the sidebar to permit 6-staff shifts only on the minimum days needed without breaking other rules."
+            )
+        elif total_day_shifts_needed <= 168 and total_night_shifts_needed <= 70:
+            st.info(
+                "ℹ️ **+1 Shift Overflow Mode Active:** Up to 6 AM/PM or 5 Night staff will be rostered only on the "
+                "minimum shifts required to meet contracted EFT, while keeping all other clinical rules intact."
+            )
+        else:
+            st.error(
+                "🚨 **WARNING: Ward Over-Contracted Even With +1 Overflow!** Contracted shifts exceed the +1 overflow "
+                "capacity (168 Day / 70 Night). Request additional leave or also tick **\"Allow Flexible EFT Targets (Softened)\"**."
+            )
+
+
+def _format_shift_pill(val, is_total_row=False, is_agency_row=False):
+    raw = "" if pd.isna(val) else str(val).strip()
+    if is_total_row:
+        return html.escape(raw)
+    if not raw:
+        return '<span class="sp-empty">–</span>'
+
+    esc = html.escape(raw)
+    if is_agency_row:
+        if raw.startswith("Short"):
+            return f'<span class="sp sp-short">{esc}</span>'
+        if raw.startswith("+"):
+            return f'<span class="sp sp-over">{esc}</span>'
+        if raw == "Fully Staffed":
+            return '<span class="sp sp-ok">✓ Full</span>'
+        return esc
+
+    if raw == "--- Leave ---":
+        return '<span class="sp sp-leave">Leave</span>'
+    if raw == "--- PD Leave ---":
+        return '<span class="sp sp-pd">PD Leave</span>'
+    if raw == "--- Study ---":
+        return '<span class="sp sp-study">Study</span>'
+    if raw == "--- External ---":
+        return '<span class="sp sp-ext">External</span>'
+
+    is_leader = "(Shift Leader)" in raw
+    is_leave_override = "(Leave Override)" in raw
+    display = raw.replace(" (Shift Leader)", "").replace(" (Leave Override)", "")
+    prefix = "★ " if is_leader else ""
+    suffix = " ⚠" if is_leave_override else ""
+
+    if raw.startswith("AM"):
+        cls = "sp sp-am"
+    elif raw.startswith("PM"):
+        cls = "sp sp-pm"
+    elif raw.startswith("Night"):
+        cls = "sp sp-night"
+    else:
+        cls = "sp sp-leave"
+
+    if is_leader:
+        cls += " sp-ldr"
+    if is_leave_override:
+        cls = "sp sp-warn"
+
+    return f'<span class="{cls}" title="{esc}">{prefix}{html.escape(display)}{suffix}</span>'
+
+
+def render_styled_roster_html(result_df, role_filter="All", search_query=""):
+    """Render a color-coded, sticky-column HTML roster matrix."""
+    day_cols = [c for c in result_df.columns if c not in ("Staff ID", "Role")]
+
+    # Legend bar
+    st.markdown(
+        """
+        <div class="roster-legend">
+            <strong>Legend:</strong>
+            <span class="sp sp-am">AM</span>
+            <span class="sp sp-pm">PM</span>
+            <span class="sp sp-night">Night</span>
+            <span class="sp sp-am sp-ldr">★ Shift Leader</span>
+            <span class="sp sp-pd">PD Leave</span>
+            <span class="sp sp-study">Study</span>
+            <span class="sp sp-ext">External</span>
+            <span class="sp sp-leave">Leave</span>
+            <span class="sp sp-short">Agency Shortfall</span>
+            <span class="sp sp-over">+1 Overflow</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    header_cells = [
+        '<th class="sticky-col-1">Staff ID</th>',
+        '<th class="sticky-col-2">Role</th>',
+    ]
+    col_flags = []
+    for col in day_cols:
+        is_ph = "(PH)" in col
+        is_wknd = col.startswith("Sat") or col.startswith("Sun")
+        col_flags.append((is_ph, is_wknd))
+        th_cls = "col-ph" if is_ph else ("col-weekend" if is_wknd else "")
+        header_cells.append(f'<th class="{th_cls}">{html.escape(col)}</th>')
+
+    q = search_query.strip().lower()
+    rows_html = []
+    for _, row in result_df.iterrows():
+        sid = str(row["Staff ID"])
+        role = str(row["Role"])
+        is_total = sid.startswith("📊")
+        is_agency = role == "AGENCY CHECK"
+
+        # Always keep ward totals and agency check rows visible; filter staff rows only
+        if not is_total and not is_agency:
+            if role_filter != "All" and role != role_filter:
+                continue
+            if q and q not in sid.lower() and q not in role.lower():
+                continue
+
+        tr_cls = "row-total" if is_total else ("row-agency" if is_agency else "")
+        cells = [
+            f'<td class="sticky-col-1">{html.escape(sid)}</td>',
+            f'<td class="sticky-col-2">{html.escape(role)}</td>',
+        ]
+        for idx, col in enumerate(day_cols):
+            _, is_wknd = col_flags[idx]
+            td_cls = "col-weekend-cell" if (is_wknd and not is_total and not is_agency) else ""
+            pill = _format_shift_pill(row[col], is_total_row=is_total, is_agency_row=is_agency)
+            cells.append(f'<td class="{td_cls}">{pill}</td>')
+        rows_html.append(f'<tr class="{tr_cls}">{"".join(cells)}</tr>')
+
+    table_html = (
+        '<div class="roster-scroll"><table class="roster-table">'
+        f'<thead><tr>{"".join(header_cells)}</tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody>'
+        '</table></div>'
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+
+
+def render_coverage_chart(result_df):
+    """Render an interactive Altair bar chart of daily AM / PM / Night staffing vs floor & ceiling."""
+    day_cols = [c for c in result_df.columns if c not in ("Staff ID", "Role")]
+    total_rows = result_df[result_df["Staff ID"].astype(str).str.startswith("📊")]
+    if len(total_rows) < 3 or not day_cols:
+        return
+
+    chart_records = []
+    shift_label_map = {
+        "📊 Ward AM Total": "AM",
+        "📊 Ward PM Total": "PM",
+        "📊 Ward Night Total": "Night",
+    }
+    for _, r in total_rows.iterrows():
+        s_name = shift_label_map.get(str(r["Staff ID"]))
+        if not s_name:
+            continue
+        for idx, col in enumerate(day_cols):
+            chart_records.append({
+                "DayOrder": idx,
+                "Date": col,
+                "Shift": s_name,
+                "Staff": int(r[col]),
+            })
+
+    chart_df = pd.DataFrame(chart_records)
+    bars = (
+        alt.Chart(chart_df)
+        .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+        .encode(
+            x=alt.X("Date:N", sort=day_cols, title=None, axis=alt.Axis(labelAngle=-35)),
+            xOffset=alt.XOffset("Shift:N", sort=["AM", "PM", "Night"]),
+            y=alt.Y("Staff:Q", title="Staff Rostered", scale=alt.Scale(domain=[0, 6.5])),
+            color=alt.Color(
+                "Shift:N",
+                sort=["AM", "PM", "Night"],
+                scale=alt.Scale(
+                    domain=["AM", "PM", "Night"],
+                    range=["#0284C7", "#D97706", "#4338CA"],
+                ),
+                legend=alt.Legend(orient="top", title=None),
+            ),
+            tooltip=["Date", "Shift", "Staff"],
+        )
+        .properties(height=300)
+    )
+
+    floor_rule = (
+        alt.Chart(pd.DataFrame({"y": [4], "Rule": ["Day Floor (4)"]}))
+        .mark_rule(strokeDash=[5, 4], color="#E11D48", strokeWidth=1.5)
+        .encode(y="y:Q")
+    )
+    cap_rule = (
+        alt.Chart(pd.DataFrame({"y": [5], "Rule": ["Standard Day Cap (5)"]}))
+        .mark_rule(strokeDash=[3, 3], color="#0F766E", strokeWidth=1.5)
+        .encode(y="y:Q")
+    )
+
+    st.altair_chart((bars + floor_rule + cap_rule).configure_view(stroke=None), use_container_width=True)
+    st.caption("Dashed red line = Day shift floor (4). Dashed teal line = Standard Day shift cap (5). Night ideal = 4 (floor 3 weekdays / 4 weekends & PH).")
+
+
+def render_fairness_summary(tally_df, result_df):
+    """Display top fairness metrics and highlighted Staff Contract Tally table."""
+    total_staff = len(tally_df)
+    exact_eft = int((tally_df["Variance"] == 0).sum()) if total_staff else 0
+
+    def parse_grant_ratio(series):
+        granted_sum, req_sum = 0, 0
+        for val in series:
+            s = str(val)
+            m = re.match(r"^(\d+)/(\d+)", s)
+            if m:
+                granted_sum += int(m.group(1))
+                req_sum += int(m.group(2))
+        return granted_sum, req_sum
+
+    rdo_g, rdo_t = parse_grant_ratio(tally_df["RDOs Granted"])
+    pref_g, pref_t = parse_grant_ratio(tally_df["Prefs Granted"])
+
+    agency_rows = result_df[result_df["Role"] == "AGENCY CHECK"]
+    day_cols = [c for c in result_df.columns if c not in ("Staff ID", "Role")]
+    total_agency_gaps = 0
+    for _, r in agency_rows.iterrows():
+        for c in day_cols:
+            m = re.match(r"Short (\d+)", str(r[c]))
+            if m:
+                total_agency_gaps += int(m.group(1))
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("EFT Target Match", f"{exact_eft}/{total_staff}", delta="100% Exact" if exact_eft == total_staff else f"{total_staff - exact_eft} with variance")
+    c2.metric("RDOs Granted", f"{rdo_g}/{rdo_t}" if rdo_t else "No requests", delta=f"{int(round(100 * rdo_g / rdo_t))}%" if rdo_t else None)
+    c3.metric("W1/W2 Prefs Granted", f"{pref_g}/{pref_t}" if pref_t else "No requests", delta=f"{int(round(100 * pref_g / pref_t))}%" if pref_t else None)
+    c4.metric("Agency Gaps (vs 5/5/4)", total_agency_gaps, delta="Fully covered" if total_agency_gaps == 0 else "Agency shifts needed", delta_color="normal" if total_agency_gaps == 0 else "inverse")
+
+    def highlight_variance(val):
+        if isinstance(val, (int, float)) and val != 0:
+            return "background-color: #FEF2F2; color: #B91C1C; font-weight: 600;"
+        return ""
+
+    styled_tally = tally_df.style.map(highlight_variance, subset=["Variance"])
+    st.dataframe(styled_tally, use_container_width=True, hide_index=True)
+
+
+def build_formatted_excel(result_df, tally_df):
+    """Build a polished, color-coded multi-tab Excel workbook using xlsxwriter."""
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="xlsxwriter") as writer:
+        result_df.to_excel(writer, sheet_name="Ward Roster", index=False)
+        tally_df.to_excel(writer, sheet_name="Staff Tally", index=False)
+
+        wb = writer.book
+        ws_roster = writer.sheets["Ward Roster"]
+        ws_tally = writer.sheets["Staff Tally"]
+
+        fmt_header = wb.add_format({"bold": True, "bg_color": "#0F172A", "font_color": "#FFFFFF", "align": "center", "valign": "vcenter", "border": 1})
+        fmt_wknd_hdr = wb.add_format({"bold": True, "bg_color": "#1E3A5F", "font_color": "#FFFFFF", "align": "center", "valign": "vcenter", "border": 1})
+        fmt_ph_hdr = wb.add_format({"bold": True, "bg_color": "#7C2D12", "font_color": "#FFFFFF", "align": "center", "valign": "vcenter", "border": 1})
+        fmt_total = wb.add_format({"bold": True, "bg_color": "#F1F5F9", "font_color": "#0F172A", "align": "center", "border": 1})
+        fmt_total_left = wb.add_format({"bold": True, "bg_color": "#F1F5F9", "font_color": "#0F172A", "align": "left", "border": 1})
+        fmt_id = wb.add_format({"bold": True, "align": "left", "border": 1})
+        fmt_role = wb.add_format({"align": "left", "font_color": "#475569", "border": 1})
+        fmt_default = wb.add_format({"align": "center", "border": 1})
+
+        shift_fmts = {
+            "am": wb.add_format({"bg_color": "#E0F2FE", "font_color": "#0369A1", "bold": True, "align": "center", "border": 1}),
+            "pm": wb.add_format({"bg_color": "#FEF3C7", "font_color": "#B45309", "bold": True, "align": "center", "border": 1}),
+            "night": wb.add_format({"bg_color": "#E0E7FF", "font_color": "#3730A3", "bold": True, "align": "center", "border": 1}),
+            "leave": wb.add_format({"bg_color": "#F1F5F9", "font_color": "#64748B", "align": "center", "border": 1}),
+            "pd": wb.add_format({"bg_color": "#ECFDF5", "font_color": "#047857", "bold": True, "align": "center", "border": 1}),
+            "study": wb.add_format({"bg_color": "#F5F3FF", "font_color": "#6D28D9", "bold": True, "align": "center", "border": 1}),
+            "ext": wb.add_format({"bg_color": "#ECFEFF", "font_color": "#0E7490", "bold": True, "align": "center", "border": 1}),
+            "short": wb.add_format({"bg_color": "#FFE4E6", "font_color": "#BE123C", "bold": True, "align": "center", "border": 1}),
+            "over": wb.add_format({"bg_color": "#FFEDD5", "font_color": "#C2410C", "bold": True, "align": "center", "border": 1}),
+            "ok": wb.add_format({"bg_color": "#DCFCE7", "font_color": "#15803D", "bold": True, "align": "center", "border": 1}),
+        }
+
+        # Format Ward Roster sheet
+        ws_roster.set_row(0, 24)
+        for col_idx, col_name in enumerate(result_df.columns):
+            if "(PH)" in col_name:
+                hdr_fmt = fmt_ph_hdr
+            elif col_name.startswith("Sat") or col_name.startswith("Sun"):
+                hdr_fmt = fmt_wknd_hdr
+            else:
+                hdr_fmt = fmt_header
+            ws_roster.write(0, col_idx, col_name, hdr_fmt)
+            width = 20 if col_idx == 0 else (16 if col_idx == 1 else 18)
+            ws_roster.set_column(col_idx, col_idx, width)
+
+        for r_idx, row in result_df.iterrows():
+            excel_row = r_idx + 1
+            sid = str(row["Staff ID"])
+            role = str(row["Role"])
+            is_total = sid.startswith("📊")
+            is_agency = role == "AGENCY CHECK"
+
+            for c_idx, col_name in enumerate(result_df.columns):
+                val = "" if pd.isna(row[col_name]) else str(row[col_name])
+                if c_idx == 0:
+                    ws_roster.write(excel_row, c_idx, val, fmt_total_left if (is_total or is_agency) else fmt_id)
+                elif c_idx == 1:
+                    ws_roster.write(excel_row, c_idx, val, fmt_total_left if (is_total or is_agency) else fmt_role)
+                elif is_total:
+                    ws_roster.write(excel_row, c_idx, val, fmt_total)
+                elif is_agency:
+                    if val.startswith("Short"):
+                        ws_roster.write(excel_row, c_idx, val, shift_fmts["short"])
+                    elif val.startswith("+"):
+                        ws_roster.write(excel_row, c_idx, val, shift_fmts["over"])
+                    elif val == "Fully Staffed":
+                        ws_roster.write(excel_row, c_idx, val, shift_fmts["ok"])
+                    else:
+                        ws_roster.write(excel_row, c_idx, val, fmt_default)
+                else:
+                    if val.startswith("AM"):
+                        cfmt = shift_fmts["am"]
+                    elif val.startswith("PM"):
+                        cfmt = shift_fmts["pm"]
+                    elif val.startswith("Night"):
+                        cfmt = shift_fmts["night"]
+                    elif val == "--- PD Leave ---":
+                        cfmt = shift_fmts["pd"]
+                    elif val == "--- Study ---":
+                        cfmt = shift_fmts["study"]
+                    elif val == "--- External ---":
+                        cfmt = shift_fmts["ext"]
+                    elif val == "--- Leave ---":
+                        cfmt = shift_fmts["leave"]
+                    else:
+                        cfmt = fmt_default
+                    ws_roster.write(excel_row, c_idx, val, cfmt)
+
+        ws_roster.freeze_panes(4, 2)
+
+        # Format Staff Tally sheet
+        ws_tally.set_row(0, 22)
+        for col_idx, col_name in enumerate(tally_df.columns):
+            ws_tally.write(0, col_idx, col_name, fmt_header)
+            width = max(13, min(28, len(col_name) + 5))
+            if col_name in ("RDOs Granted", "Prefs Granted"):
+                width = 24
+            ws_tally.set_column(col_idx, col_idx, width)
+        ws_tally.freeze_panes(1, 1)
+
+    return buffer.getvalue()
 
 
 def build_column_config():
@@ -2127,7 +3031,10 @@ def render_diagnostic_report(diag):
             st.markdown(f"- {msg}")
 
     if diag["core_days"] or diag["core_staff"] or diag["core_rules"]:
-        with st.expander("🔍 Detailed Solver Conflict Breakdown (Exact Clashing Rules)", expanded=not (diag["staff_conflicts"] or diag["day_conflicts"])):
+        with st.expander(
+            "🔍 Detailed Solver Conflict Breakdown (Exact Clashing Rules)",
+            expanded=not (diag["staff_conflicts"] or diag["day_conflicts"]),
+        ):
             if diag["core_days"]:
                 st.markdown("**Conflicting Days / Shift Floors:**")
                 for msg in diag["core_days"]:
@@ -2193,10 +3100,11 @@ def render_audit_summary(audit_info, debug_flags):
         elif any_override_enabled:
             lines.append("- No rule exceptions were needed — all standard clinical rules were met!")
 
-        rest_parts = []
-        rest_parts.append(f"Single-day shifts: **{len(iso_on)}**" + (f" ({', '.join(iso_on[:5])})" if iso_on else ""))
-        rest_parts.append(f"1-day rest breaks: **{len(iso_off)}**" + (f" ({', '.join(iso_off[:5])})" if iso_off else ""))
-        rest_parts.append(f"EFT variance staff: **{len(eft_var)}**" + (f" ({', '.join(eft_var[:5])})" if eft_var else ""))
+        rest_parts = [
+            f"Single-day shifts: **{len(iso_on)}**" + (f" ({', '.join(iso_on[:5])})" if iso_on else ""),
+            f"1-day rest breaks: **{len(iso_off)}**" + (f" ({', '.join(iso_off[:5])})" if iso_off else ""),
+            f"EFT variance staff: **{len(eft_var)}**" + (f" ({', '.join(eft_var[:5])})" if eft_var else ""),
+        ]
         lines.append(f"- **Core Rule Integrity Check:** {' | '.join(rest_parts)}")
 
         if exceptions or iso_on or iso_off or eft_var:
@@ -2206,13 +3114,12 @@ def render_audit_summary(audit_info, debug_flags):
 
 
 def run_app():
-    st.set_page_config(layout="wide", page_title="Ward Rostering Engine")
+    st.set_page_config(layout="wide", page_title="1 East Roster Engine", page_icon="🏥")
+    inject_custom_css()
 
     # Stop the app from loading the rest of the code if the password is wrong
     if not check_password():
         st.stop()
-
-    st.title("Automated Ward Rostering Engine")
 
     conn = st.connection("gsheets", type=GSheetsConnection)
     SHEET_URL = "Ward Staff Profiles"
@@ -2224,8 +3131,10 @@ def run_app():
         try:
             pulled_df = conn.read(spreadsheet=SHEET_URL, ttl=0).dropna(how="all")
             st.session_state.staff_df = normalize_staff_df(pulled_df)
+            st.session_state.cloud_connected = True
         except Exception:
             st.session_state.staff_df = normalize_staff_df(load_initial_staff())
+            st.session_state.cloud_connected = False
     else:
         st.session_state.staff_df = normalize_staff_df(st.session_state.staff_df)
 
@@ -2233,155 +3142,118 @@ def run_app():
     fortnight_key = f"fortnight_editor_{st.session_state.editor_version}"
     profile_key = f"profile_editor_{st.session_state.editor_version}"
 
-    # Preview merged edits for live Ward Capacity Dashboard metrics
-    live_df = merge_tab_edits(
-        base_df,
-        st.session_state.get(fortnight_key),
-        st.session_state.get(profile_key),
-    )
+    # Preview merged edits for live Ward Capacity Dashboard metrics and header badge
+    fortnight_state_now = st.session_state.get(fortnight_key)
+    profile_state_now = st.session_state.get(profile_key)
+    live_df = merge_tab_edits(base_df, fortnight_state_now, profile_state_now)
+    pending_edits = count_pending_edits(fortnight_state_now, profile_state_now)
+
+    # Initialize flexible ruleset checkbox session state cleanly
+    flag_keys = [
+        "allow_ceiling_overflow",
+        "relax_floor_limits",
+        "relax_en_cap",
+        "relax_night_pool",
+        "relax_fatigue",
+        "relax_eft",
+        "relax_leave",
+        "ignore_leadership",
+    ]
+    for fk in flag_keys:
+        if f"flag_{fk}" not in st.session_state:
+            st.session_state[f"flag_{fk}"] = False
+
+    def apply_ruleset_preset():
+        mode = st.session_state.get("operating_mode", "Standard Clinical Rules")
+        for fk in flag_keys:
+            st.session_state[f"flag_{fk}"] = False
+        if mode == "Over-Contracted (+1 Overflow)":
+            st.session_state["flag_allow_ceiling_overflow"] = True
+        elif mode == "Short-Staffed (Flexible Floors)":
+            st.session_state["flag_relax_floor_limits"] = True
 
     with st.sidebar:
-        st.header("Roster Settings")
+        st.markdown("### 📅 Roster Settings")
         start_date = st.date_input("Roster Start Date", datetime.date.today())
         roster_days = st.slider("Roster Length (Days)", min_value=14, max_value=182, value=14, step=7)
 
         st.markdown("---")
-        st.header("🛠️ Flexible Rulesets")
-        st.caption(
-            "Each option bends **only** that specific rule by the minimum amount needed, "
-            "while keeping 2-day minimum rest, block cohesion, and all other rules intact."
+        st.markdown("### 🛠️ Flexible Rulesets")
+        st.radio(
+            "Operating Mode",
+            options=[
+                "Standard Clinical Rules",
+                "Over-Contracted (+1 Overflow)",
+                "Short-Staffed (Flexible Floors)",
+            ],
+            key="operating_mode",
+            on_change=apply_ruleset_preset,
+            help="Quick presets bend only that specific rule by the minimum amount needed while keeping 2-day rest and all other rules intact.",
         )
-        debug_flags = {
-            "allow_ceiling_overflow": st.checkbox(
-                "Allow +1 Shift Overflow (Max 6 AM/PM, 5 Night)",
-                help="Use when the ward is over-contracted (low leave). Heavily penalized so 6-staff shifts only occur on the exact 1-2 days needed.",
-            ),
-            "relax_floor_limits": st.checkbox(
-                "Allow Shifts Below Floor (Short-Staffed Mode)",
-                help="Spreads unavoidable shortages gently (avoiding 0/1-staff shifts) while keeping EN/Learner caps and 2-day rest intact.",
-            ),
-            "relax_en_cap": st.checkbox(
-                "Allow >2 EN/Learner per Shift",
-                help="Only allows a 3rd EN/Learner on the exact shift(s) where RN/ANUM cover is unavailable.",
-            ),
-            "relax_night_pool": st.checkbox(
-                "Allow Cross-Pool Shifts (Emergency Cover)",
-                help="Heavily penalized so only the minimum cross-pool shifts needed are scheduled.",
-            ),
-            "relax_fatigue": st.checkbox(
-                "Relax Hard Consecutive-Shift & Turnaround Caps (Keep 2-Day Rest)",
-                help="Softens hard consecutive/turnaround caps only where unavoidable, while still enforcing 2-day minimum rest and no single-day shifts.",
-            ),
-            "relax_eft": st.checkbox(
-                "Allow Flexible EFT Targets (Softened)",
-                help="Softens EFT from strict to flexible while still keeping staff close to contracted shifts.",
-            ),
-            "relax_leave": st.checkbox(
-                "Allow Working on Leave / Unavailable Days (Last Resort)",
-                help="Heavily penalized (60,000 pts) so leave is only overridden if mathematically unavoidable.",
-            ),
-            "ignore_leadership": st.checkbox(
-                "Relax Leadership & Gender Mix Penalties",
-                help="Disables soft leadership and female-on-shift penalties.",
-            ),
-        }
 
-    # --- WARD CAPACITY DASHBOARD ---
-    def parse_days_length(day_string):
-        if pd.isna(day_string) or str(day_string).strip() == "" or str(day_string).strip().lower() == "nan":
-            return 0
-        try:
-            return len([int(x.strip()) - 1 for x in str(day_string).split(",")])
-        except ValueError:
-            return 0
+        active_advanced_count = sum(1 for fk in flag_keys if st.session_state.get(f"flag_{fk}", False))
+        with st.expander(
+            f"⚙️ Advanced Rule Overrides ({active_advanced_count} active)" if active_advanced_count else "⚙️ Advanced Rule Overrides",
+            expanded=False,
+        ):
+            st.caption(
+                "Fine-tune individual surgical overrides. Each rule bends only where unavoidable, "
+                "preserving 2-day minimum rest and block cohesion."
+            )
+            debug_flags = {
+                "allow_ceiling_overflow": st.checkbox(
+                    "Allow +1 Shift Overflow (Max 6 AM/PM, 5 Night)",
+                    key="flag_allow_ceiling_overflow",
+                    help="Use when the ward is over-contracted (low leave). Heavily penalized so 6-staff shifts only occur on the exact 1-2 days needed.",
+                ),
+                "relax_floor_limits": st.checkbox(
+                    "Allow Shifts Below Floor (Short-Staffed Mode)",
+                    key="flag_relax_floor_limits",
+                    help="Spreads unavoidable shortages gently (avoiding 0/1-staff shifts) while keeping EN/Learner caps and 2-day rest intact.",
+                ),
+                "relax_en_cap": st.checkbox(
+                    "Allow >2 EN/Learner per Shift",
+                    key="flag_relax_en_cap",
+                    help="Only allows a 3rd EN/Learner on the exact shift(s) where RN/ANUM cover is unavailable.",
+                ),
+                "relax_night_pool": st.checkbox(
+                    "Allow Cross-Pool Shifts (Emergency Cover)",
+                    key="flag_relax_night_pool",
+                    help="Heavily penalized so only the minimum cross-pool shifts needed are scheduled.",
+                ),
+                "relax_fatigue": st.checkbox(
+                    "Relax Hard Consecutive-Shift & Turnaround Caps (Keep 2-Day Rest)",
+                    key="flag_relax_fatigue",
+                    help="Softens hard consecutive/turnaround caps only where unavoidable, while still enforcing 2-day minimum rest and no single-day shifts.",
+                ),
+                "relax_eft": st.checkbox(
+                    "Allow Flexible EFT Targets (Softened)",
+                    key="flag_relax_eft",
+                    help="Softens EFT from strict to flexible while still keeping staff close to contracted shifts.",
+                ),
+                "relax_leave": st.checkbox(
+                    "Allow Working on Leave / Unavailable Days (Last Resort)",
+                    key="flag_relax_leave",
+                    help="Heavily penalized (60,000 pts) so leave is only overridden if mathematically unavoidable.",
+                ),
+                "ignore_leadership": st.checkbox(
+                    "Relax Leadership & Gender Mix Penalties",
+                    key="flag_ignore_leadership",
+                    help="Disables soft leadership and female-on-shift penalties.",
+                ),
+            }
 
-    total_day_shifts_needed = 0
-    total_night_shifts_needed = 0
-    total_night_eft = 0.0
-
-    for _, row in live_df.iterrows():
-        if row["Entire_Roster_Leave"]:
-            continue
-
-        primary_eft = float(row["EFT"])
-        secondary_eft = float(row["Secondary_EFT"])
-        total_eft = primary_eft + secondary_eft
-
-        if row["Night_Pool"]:
-            total_night_eft += total_eft
-            shift_len = 10.0
-        else:
-            shift_len = 8.0
-
-        base_shifts_raw = (total_eft * 80.0) / shift_len
-        base_shifts_rounded = math.ceil(base_shifts_raw)
-
-        valid_leave = parse_days_length(row["Approved_Leave_Days"])
-        pd_leave = parse_days_length(row["PD_Leave_Days"])
-        study_leave_new = parse_days_length(row["Study_Leave_Days"])
-
-        fraction = max(0.0, (14 - valid_leave) / 14)
-        clinical = int(math.floor(base_shifts_rounded * fraction + 0.5))
-        target = max(0, clinical - pd_leave - study_leave_new)
-
-        if row["Night_Pool"]:
-            total_night_shifts_needed += target
-        else:
-            total_day_shifts_needed += target
-
-    day_capacity = 168 if debug_flags["allow_ceiling_overflow"] else 140
-    night_capacity = 70 if debug_flags["allow_ceiling_overflow"] else 56
-
-    col_a, col_b, col_c = st.columns(3)
-    col_a.metric(
-        "Total Day Shifts Contracted",
-        total_day_shifts_needed,
-        delta=f"{day_capacity - total_day_shifts_needed} Empty Ward Slots"
-        + (" (Overflow Cap)" if debug_flags["allow_ceiling_overflow"] else ""),
-        delta_color="normal" if day_capacity >= total_day_shifts_needed else "inverse",
+    # --- BRANDED HEADER & CAPACITY DASHBOARD ---
+    render_app_header(
+        start_date,
+        roster_days,
+        st.session_state.get("cloud_connected", False),
+        pending_edits,
     )
-    col_b.metric(
-        "Total Night Shifts Contracted",
-        total_night_shifts_needed,
-        delta=f"{night_capacity - total_night_shifts_needed} Empty Ward Slots"
-        + (" (Overflow Cap)" if debug_flags["allow_ceiling_overflow"] else ""),
-        delta_color="normal" if night_capacity >= total_night_shifts_needed else "inverse",
-    )
+    render_capacity_dashboard(live_df, debug_flags)
 
-    if total_night_eft > 6.3:
-        eft_color = "🟢"
-        eft_status = "Optimal"
-    elif total_night_eft >= 5.5:
-        eft_color = "🟠"
-        eft_status = "Borderline"
-    else:
-        eft_color = "🔴"
-        eft_status = "Critical Shortage"
-
-    col_c.metric(f"{eft_color} Night Pool Capacity", f"{total_night_eft:.2f} EFT", delta=eft_status, delta_color="off")
-
-    if total_day_shifts_needed > 140 or total_night_shifts_needed > 56:
-        if not debug_flags["allow_ceiling_overflow"]:
-            st.warning(
-                "⚠️ **Ward Over-Contracted:** Contracted shifts exceed the standard ward cap (140 Day / 56 Night). "
-                "Tick **\"Allow +1 Shift Overflow (Max 6 AM/PM, 5 Night)\"** under **Flexible Rulesets** in the sidebar "
-                "to permit 6-staff shifts only on the minimum days needed without breaking other rules."
-            )
-        elif total_day_shifts_needed <= 168 and total_night_shifts_needed <= 70:
-            st.info(
-                "ℹ️ **+1 Shift Overflow Mode Active:** Up to 6 AM/PM or 5 Night staff will be rostered only on the "
-                "minimum shifts required to meet contracted EFT, while keeping all other clinical rules intact."
-            )
-        else:
-            st.error(
-                "🚨 **WARNING: Ward Over-Contracted Even With +1 Overflow!** Contracted shifts exceed the +1 overflow "
-                "capacity (168 Day / 70 Night). Request additional leave or also tick **\"Allow Flexible EFT Targets (Softened)\"**."
-            )
-    # -----------------------------------
-
-    st.markdown("---")
-
-    st.subheader("Staff Pool Management")
+    # --- STAFF POOL MANAGEMENT ---
+    st.markdown('<div class="section-heading"><h3>👥 Staff Pool Management</h3></div>', unsafe_allow_html=True)
 
     column_config = build_column_config()
     extra_sheet_cols = [
@@ -2434,96 +3306,155 @@ def run_app():
     if st.session_state.get("save_flash_msg"):
         st.success(st.session_state.pop("save_flash_msg"))
 
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("Save Staff Profiles"):
-            with st.spinner("Saving securely..."):
-                save_df = edited_df.copy()
-                for col in BOOL_COLS:
-                    if col in save_df.columns:
-                        save_df[col] = save_df[col].astype(str).str.upper()
-                try:
-                    conn.update(spreadsheet=SHEET_URL, data=save_df)
-                    st.session_state.staff_df = edited_df.copy()
-                    st.session_state.editor_version += 1
-                    st.session_state.save_flash_msg = "Saved to Cloud! (All columns preserved safely.)"
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"🚨 Failed to save to Google Sheets: {e}")
+    # --- ACTION BAR ---
+    act_col1, act_col2, act_col3 = st.columns([1.2, 1.2, 1.6])
+    with act_col1:
+        save_clicked = st.button("Save Staff Profiles", use_container_width=True)
+    with act_col2:
+        sync_clicked = st.button("🔄 Sync from Google Sheet", use_container_width=True)
+    with act_col3:
+        generate_clicked = st.button("Generate Roster", type="primary", use_container_width=True)
 
-    with col2:
-        if st.button("🔄 Sync from Google Sheet"):
-            if "staff_df" in st.session_state:
-                del st.session_state["staff_df"]
-            st.session_state.editor_version += 1
-            st.rerun()
+    if save_clicked:
+        with st.spinner("Saving securely to Google Sheets..."):
+            save_df = edited_df.copy()
+            for col in BOOL_COLS:
+                if col in save_df.columns:
+                    save_df[col] = save_df[col].astype(str).str.upper()
+            try:
+                conn.update(spreadsheet=SHEET_URL, data=save_df)
+                st.session_state.staff_df = edited_df.copy()
+                st.session_state.editor_version += 1
+                st.session_state.save_flash_msg = "Saved to Cloud! (All columns preserved safely.)"
+                st.rerun()
+            except Exception as e:
+                st.error(f"🚨 Failed to save to Google Sheets: {e}")
 
-    if st.button("Generate Roster", type="primary"):
-        # --- PRE-FLIGHT CHECK ---
+    if sync_clicked:
+        if "staff_df" in st.session_state:
+            del st.session_state["staff_df"]
+        st.session_state.editor_version += 1
+        st.rerun()
+
+    if generate_clicked:
+        # Clear any stale previous failure state and run pre-flight check
         preflight_errors, preflight_warnings = validate_roster_inputs(edited_df, roster_days, start_date)
-
-        if preflight_warnings:
-            st.warning(
-                "**⚠️ Pre-Flight Heads-Up (Roster will still run):**\n"
-                + "\n".join(f"- {w}" for w in preflight_warnings)
-            )
+        st.session_state["last_preflight_warnings"] = preflight_warnings
 
         if preflight_errors:
-            st.error(
-                f"🛑 **Pre-Flight Check Failed ({len(preflight_errors)} issue(s) found):** "
-                "Please fix the typos or invalid entries below before generating the roster:\n"
-                + "\n".join(f"- {err}" for err in preflight_errors)
-            )
+            st.session_state.pop("last_roster", None)
+            st.session_state["last_preflight_errors"] = preflight_errors
+            st.session_state.pop("last_diag", None)
         else:
-            with st.spinner("Calculating optimal shifts..."):
+            st.session_state.pop("last_preflight_errors", None)
+            with st.spinner("Optimizing 1 East clinical roster..."):
                 result_df, tally_df, solver_status, audit_info = solve_roster(
                     edited_df, roster_days, start_date, debug_flags
                 )
                 if result_df is not None:
-                    st.success("Roster Generated Successfully!")
-                    render_audit_summary(audit_info, debug_flags)
-
-                    st.subheader("📋 Staff Contract Tally")
-                    st.dataframe(tally_df, use_container_width=True)
-
-                    st.subheader("🏥 Final Ward Roster")
-                    st.dataframe(result_df, use_container_width=True)
-
-                    try:
-                        buffer = io.BytesIO()
-                        with pd.ExcelWriter(buffer, engine="xlsxwriter") as writer:
-                            result_df.to_excel(writer, sheet_name="Ward Roster", index=False)
-                            tally_df.to_excel(writer, sheet_name="Staff Tally", index=False)
-
-                        st.download_button(
-                            label="📥 Download Complete Spreadsheet (Excel)",
-                            data=buffer.getvalue(),
-                            file_name="ward_roster_complete.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        )
-                    except ImportError:
-                        st.info(
-                            "💡 Tip: Run `pip install xlsxwriter` in your terminal to get a multi-tab Excel file. "
-                            "Falling back to a combined CSV."
-                        )
-                        csv_roster = result_df.to_csv(index=False)
-                        csv_tally = tally_df.to_csv(index=False)
-                        combined_csv = f"WARD ROSTER\n{csv_roster}\n\nSTAFF CONTRACT TALLY\n{csv_tally}"
-
-                        st.download_button(
-                            label="📥 Download Combined Spreadsheet (CSV)",
-                            data=combined_csv.encode("utf-8"),
-                            file_name="ward_roster_combined.csv",
-                            mime="text/csv",
-                        )
+                    st.session_state.pop("last_diag", None)
+                    st.session_state["last_roster"] = {
+                        "result_df": result_df,
+                        "tally_df": tally_df,
+                        "audit_info": audit_info,
+                        "debug_flags": dict(debug_flags),
+                        "start_date": start_date,
+                        "roster_days": roster_days,
+                        "generated_at": datetime.datetime.now().strftime("%H:%M"),
+                    }
                 else:
-                    diag = diagnose_infeasibility(
+                    st.session_state.pop("last_roster", None)
+                    st.session_state["last_diag"] = diagnose_infeasibility(
                         edited_df, roster_days, start_date, debug_flags, solver_status=solver_status
                     )
-                    render_diagnostic_report(diag)
+
+    # Render pre-flight warnings/errors or solver diagnostics if present
+    if st.session_state.get("last_preflight_warnings"):
+        st.warning(
+            "**⚠️ Pre-Flight Heads-Up (Roster will still run):**\n"
+            + "\n".join(f"- {w}" for w in st.session_state["last_preflight_warnings"])
+        )
+
+    if st.session_state.get("last_preflight_errors"):
+        errs = st.session_state["last_preflight_errors"]
+        st.error(
+            f"🛑 **Pre-Flight Check Failed ({len(errs)} issue(s) found):** "
+            "Please fix the typos or invalid entries below before generating the roster:\n"
+            + "\n".join(f"- {err}" for err in errs)
+        )
+
+    if st.session_state.get("last_diag"):
+        render_diagnostic_report(st.session_state["last_diag"])
+
+    # --- PERSISTENT GENERATED ROSTER WORKSPACE ---
+    if st.session_state.get("last_roster"):
+        bundle = st.session_state["last_roster"]
+        result_df = bundle["result_df"]
+        tally_df = bundle["tally_df"]
+        audit_info = bundle["audit_info"]
+        saved_flags = bundle["debug_flags"]
+
+        st.markdown("---")
+        st.success(
+            f"Roster Generated Successfully! (1 East • {bundle['roster_days']} days starting "
+            f"{bundle['start_date'].strftime('%d %b %Y')} • generated at {bundle['generated_at']})"
+        )
+        render_audit_summary(audit_info, saved_flags)
+
+        res_tab1, res_tab2, res_tab3 = st.tabs([
+            "🏥 Visual Ward Roster",
+            "📊 Shift Coverage Chart",
+            "📋 Staff Contract Tally & Fairness",
+        ])
+
+        with res_tab1:
+            f_col1, f_col2, f_col3 = st.columns([1.2, 1.8, 1.5])
+            with f_col1:
+                role_filter = st.selectbox(
+                    "Filter by Role",
+                    options=["All", "ANUM", "RN (In Charge)", "RN", "EN/Learner"],
+                    key="roster_role_filter",
+                )
+            with f_col2:
+                search_query = st.text_input(
+                    "Search Staff ID",
+                    placeholder="Type Staff ID to filter...",
+                    key="roster_search_query",
+                )
+            with f_col3:
+                st.write("")
+                try:
+                    excel_bytes = build_formatted_excel(result_df, tally_df)
+                    st.download_button(
+                        label="📥 Download Formatted Excel (.xlsx)",
+                        data=excel_bytes,
+                        file_name=f"1_east_roster_{bundle['start_date'].strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+                except ImportError:
+                    csv_roster = result_df.to_csv(index=False)
+                    csv_tally = tally_df.to_csv(index=False)
+                    combined_csv = f"WARD ROSTER\n{csv_roster}\n\nSTAFF CONTRACT TALLY\n{csv_tally}"
+                    st.download_button(
+                        label="📥 Download Combined CSV",
+                        data=combined_csv.encode("utf-8"),
+                        file_name=f"1_east_roster_{bundle['start_date'].strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+
+            render_styled_roster_html(result_df, role_filter=role_filter, search_query=search_query)
+
+        with res_tab2:
+            render_coverage_chart(result_df)
+
+        with res_tab3:
+            render_fairness_summary(tally_df, result_df)
 
 
 if __name__ == "__main__":
     run_app()
+
 
 
