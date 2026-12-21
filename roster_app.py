@@ -518,8 +518,28 @@ def solve_roster(df, num_days, start_date, debug_flags):
     end_date = start_date + datetime.timedelta(days=num_days)
     vic_holidays = holidays.AU(subdiv='VIC', years=[start_date.year, end_date.year])
     
+    allow_ceiling_overflow = bool(debug_flags.get("allow_ceiling_overflow", False))
+    relax_floor_limits = bool(debug_flags.get("relax_floor_limits") or debug_flags.get("ignore_coverage"))
+    relax_en_cap = bool(debug_flags.get("relax_en_cap", False))
+    relax_night_pool = bool(debug_flags.get("relax_night_pool") or debug_flags.get("ignore_night_pool"))
+    relax_leave = bool(debug_flags.get("relax_leave") or debug_flags.get("ignore_leave"))
+    relax_fatigue = bool(debug_flags.get("relax_fatigue") or debug_flags.get("ignore_fatigue"))
+    relax_eft = bool(debug_flags.get("relax_eft") or debug_flags.get("ignore_eft"))
+    ignore_leadership = bool(debug_flags.get("ignore_leadership", False))
+
+    am_cap = 6 if allow_ceiling_overflow else 5
+    pm_cap = 6 if allow_ceiling_overflow else 5
+    night_cap = 5 if allow_ceiling_overflow else 4
+
     staffing_level_penalties = []
     leadership_penalties = []
+    critical_penalties = []
+    soft_fatigue_penalties = []
+    iso_off_records = []
+    iso_on_records = []
+    leave_override_records = []
+    cross_pool_records = []
+    fatigue_override_records = []
 
     for d in all_days:
         current_date = start_date + datetime.timedelta(days=d)
@@ -527,40 +547,85 @@ def solve_roster(df, num_days, start_date, debug_flags):
         is_monday = current_date.weekday() == 0
         is_friday = current_date.weekday() == 4
         is_pub_hol = current_date in vic_holidays
+        target_night = 4 if (is_weekend or is_pub_hol) else 3
         
         am_sum = sum(roster[(n, d, 0)] for n in all_staff)
         pm_sum = sum(roster[(n, d, 1)] for n in all_staff)
         night_sum = sum(roster[(n, d, 2)] for n in all_staff)
         
-        model.Add(am_sum <= 5)
-        model.Add(pm_sum <= 5)
-        model.Add(night_sum <= 4)
+        model.Add(am_sum <= am_cap)
+        model.Add(pm_sum <= pm_cap)
+        model.Add(night_sum <= night_cap)
         
-        # --- UPGRADED: AM SHIFT PREFERENCE DURING SHORTAGES ---
-        # Track missing shifts regardless of the floor constraint so the solver gracefully prioritizes shifts
+        # --- UPGRADED: AM SHIFT PREFERENCE DURING SHORTAGES + SURGICAL OVERFLOW ---
+        # Track missing shifts relative to standard ideal (5 AM, 5 PM, 4 Night)
         missing_am = model.NewIntVar(0, 5, f'missing_am_d{d}')
-        model.Add(missing_am == 5 - am_sum)
+        if allow_ceiling_overflow:
+            model.Add(missing_am >= 5 - am_sum)
+            overflow_am = model.NewIntVar(0, 1, f'overflow_am_d{d}')
+            model.Add(overflow_am >= am_sum - 5)
+            critical_penalties.append(overflow_am * 12000)
+        else:
+            model.Add(missing_am == 5 - am_sum)
         staffing_level_penalties.append(missing_am * (550 if (is_weekend or is_monday or is_pub_hol) else 250))
             
         missing_pm = model.NewIntVar(0, 5, f'missing_pm_d{d}')
-        model.Add(missing_pm == 5 - pm_sum)
+        if allow_ceiling_overflow:
+            model.Add(missing_pm >= 5 - pm_sum)
+            overflow_pm = model.NewIntVar(0, 1, f'overflow_pm_d{d}')
+            model.Add(overflow_pm >= pm_sum - 5)
+            critical_penalties.append(overflow_pm * 12000)
+            both_day_overflow = model.NewBoolVar(f'both_day_overflow_d{d}')
+            model.Add(overflow_am + overflow_pm - 1 <= both_day_overflow)
+            staffing_level_penalties.append(both_day_overflow * 300)
+        else:
+            model.Add(missing_pm == 5 - pm_sum)
         staffing_level_penalties.append(missing_pm * (500 if (is_weekend or is_friday or is_pub_hol) else 200))
             
         missing_night = model.NewIntVar(0, 4, f'missing_night_d{d}')
-        model.Add(missing_night == 4 - night_sum)
+        if allow_ceiling_overflow:
+            model.Add(missing_night >= 4 - night_sum)
+            overflow_night = model.NewIntVar(0, 1, f'overflow_night_d{d}')
+            model.Add(overflow_night >= night_sum - 4)
+            critical_penalties.append(overflow_night * 12000)
+        else:
+            model.Add(missing_night == 4 - night_sum)
         staffing_level_penalties.append(missing_night * (500 if (is_weekend or is_pub_hol) else 200))
         
-        if not debug_flags.get("ignore_coverage"):
+        if not relax_floor_limits:
             model.Add(am_sum >= 4)
             model.Add(pm_sum >= 4)
-            target_night = 4 if (is_weekend or is_pub_hol) else 3
             model.Add(night_sum >= target_night)
+        else:
+            # Surgical floor relaxation: escalating quadratic penalties prevent 0/1-staff shifts
+            # while staying below 2-day rest (20,000) and EFT (100,000) for a 1-person dip
+            below_am = model.NewIntVar(0, 4, f'below_am_d{d}')
+            model.Add(below_am >= 4 - am_sum)
+            below_am_sq = model.NewIntVar(0, 16, f'below_am_sq_d{d}')
+            model.AddMultiplicationEquality(below_am_sq, [below_am, below_am])
+            critical_penalties.append(below_am * 5500 + below_am_sq * 8000)
+
+            below_pm = model.NewIntVar(0, 4, f'below_pm_d{d}')
+            model.Add(below_pm >= 4 - pm_sum)
+            below_pm_sq = model.NewIntVar(0, 16, f'below_pm_sq_d{d}')
+            model.AddMultiplicationEquality(below_pm_sq, [below_pm, below_pm])
+            critical_penalties.append(below_pm * 5000 + below_pm_sq * 8000)
+
+            below_night = model.NewIntVar(0, target_night, f'below_night_d{d}')
+            model.Add(below_night >= target_night - night_sum)
+            below_night_sq = model.NewIntVar(0, target_night * target_night, f'below_night_sq_d{d}')
+            model.AddMultiplicationEquality(below_night_sq, [below_night, below_night])
+            critical_penalties.append(below_night * 5200 + below_night_sq * 8000)
         # ------------------------------------------------------
             
         for s in range(3):
             en_count = sum(roster[(n, d, s)] for n in all_staff if df.iloc[n]["Role"] == "EN/Learner")
-            if not debug_flags.get("ignore_coverage"):
+            if not relax_en_cap:
                 model.Add(en_count <= 2)
+            else:
+                excess_en = model.NewIntVar(0, 6, f'excess_en_d{d}_s{s}')
+                model.Add(excess_en >= en_count - 2)
+                critical_penalties.append(excess_en * 10000)
             
     is_leader = {}
     for d in all_days:
@@ -572,7 +637,7 @@ def solve_roster(df, num_days, start_date, debug_flags):
             model.Add(total_staff_working > 0).OnlyEnforceIf(shift_active)
             model.Add(total_staff_working == 0).OnlyEnforceIf(shift_active.Not())
             
-            if not debug_flags.get("ignore_leadership"):
+            if not ignore_leadership:
                 females_on_shift = sum(roster[(n, d, s)] for n in females if (n, d, s) in roster)
                 missing_female = model.NewIntVar(0, 1, f'missing_fem_d{d}_s{s}')
                 model.Add(females_on_shift + missing_female >= 1)
@@ -581,7 +646,7 @@ def solve_roster(df, num_days, start_date, debug_flags):
             anum_sum = sum(role_primary[(n, d, s)] for n in all_staff if df.iloc[n]["Role"] == "ANUM") + sum(role_secondary[(n, d, s)] for n in all_staff if df.iloc[n]["Secondary_Role"] == "ANUM")
             rn_in_charge_sum = sum(role_primary[(n, d, s)] for n in all_staff if df.iloc[n]["Role"] == "RN (In Charge)") + sum(role_secondary[(n, d, s)] for n in all_staff if df.iloc[n]["Secondary_Role"] == "RN (In Charge)")
             
-            if not debug_flags.get("ignore_leadership"):
+            if not ignore_leadership:
                 total_anums_on_shift = sum(roster[(n, d, s)] for n in all_staff if df.iloc[n]["Role"] == "ANUM")
                 excess_anum = model.NewIntVar(0, 10, f'excess_anum_d{d}_s{s}')
                 model.Add(total_anums_on_shift - 1 <= excess_anum)
@@ -615,7 +680,7 @@ def solve_roster(df, num_days, start_date, debug_flags):
                 model.Add(is_ldr <= can_be_leader)
                 shift_leader_vars.append(is_ldr)
                 
-                if not debug_flags.get("ignore_leadership"):
+                if not ignore_leadership:
                     if is_prim_ldr or is_sec_ldr:
                         role_str = df.iloc[n]["Role"]
                         sec_str = df.iloc[n]["Secondary_Role"]
@@ -629,10 +694,10 @@ def solve_roster(df, num_days, start_date, debug_flags):
             model.Add(sum(shift_leader_vars) + no_leader == 1).OnlyEnforceIf(shift_active)
             model.Add(sum(shift_leader_vars) == 0).OnlyEnforceIf(shift_active.Not())
             
-            if not debug_flags.get("ignore_leadership"):
+            if not ignore_leadership:
                 leadership_penalties.append(no_leader * 1000)
 
-    if not debug_flags.get("ignore_leadership"):
+    if not ignore_leadership:
         for n in all_staff:
             if df.iloc[n].get("Prefer_Not_In_Charge", False):
                 leader_count = sum(is_leader[(n, d, s)] for d in all_days for s in range(3))
@@ -640,15 +705,25 @@ def solve_roster(df, num_days, start_date, debug_flags):
                 model.Add(leader_count - 1 <= excess_leader)
                 leadership_penalties.append(excess_leader * 200)
             
-    if not debug_flags.get("ignore_night_pool"):
-        for n in all_staff:
-            is_night_pool = df.iloc[n]["Night_Pool"]
-            for d in all_days:
+    for n in all_staff:
+        is_night_pool = df.iloc[n]["Night_Pool"]
+        for d in all_days:
+            if not relax_night_pool:
                 if is_night_pool:
                     model.Add(roster[(n, d, 0)] == 0)
                     model.Add(roster[(n, d, 1)] == 0)
                 else:
                     model.Add(roster[(n, d, 2)] == 0)
+            else:
+                # Surgical cross-pool relaxation: heavily penalize cross-pool shifts so only minimum needed occur
+                if is_night_pool:
+                    critical_penalties.append(roster[(n, d, 0)] * 8000)
+                    critical_penalties.append(roster[(n, d, 1)] * 8000)
+                    cross_pool_records.append((n, d, 0, roster[(n, d, 0)]))
+                    cross_pool_records.append((n, d, 1, roster[(n, d, 1)]))
+                else:
+                    critical_penalties.append(roster[(n, d, 2)] * 8000)
+                    cross_pool_records.append((n, d, 2, roster[(n, d, 2)]))
 
     for n in all_staff:
         leave_str = str(df.iloc[n]["Approved_Leave_Days"])
@@ -657,22 +732,29 @@ def solve_roster(df, num_days, start_date, debug_flags):
         ext_days_set = set(parse_days(str(df.iloc[n].get("External_Working_Days", ""))))
         
         unavailable_days = set(parse_days(leave_str)) | study_days_set | pd_days_set | ext_days_set
-                
-        if not debug_flags.get("ignore_leave"):
-            for d in unavailable_days:
-                if 0 <= d < num_days:
-                    for s in range(3):
-                        if (n, d, s) in roster: model.Add(roster[(n, d, s)] == 0)
 
         dow_str = str(df.iloc[n]["Unavailable_DOW"]).lower()
-        if dow_str and dow_str != "nan" and not debug_flags.get("ignore_leave"):
+        dow_days = set()
+        if dow_str and dow_str != "nan":
             for d in all_days:
                 current_date = start_date + datetime.timedelta(days=d)
                 if current_date.strftime("%A").lower() in dow_str:
-                    for s in range(3): model.Add(roster[(n, d, s)] == 0)
+                    dow_days.add(d)
 
-    fatigue_penalties = []
-    
+        all_blocked_days = {d for d in (unavailable_days | dow_days) if 0 <= d < num_days}
+        if not relax_leave:
+            for d in all_blocked_days:
+                for s in range(3):
+                    if (n, d, s) in roster:
+                        model.Add(roster[(n, d, s)] == 0)
+        else:
+            # Surgical leave relaxation: massive penalty (60,000) so leave is only broken if unavoidable
+            for d in all_blocked_days:
+                for s in range(3):
+                    if (n, d, s) in roster:
+                        critical_penalties.append(roster[(n, d, s)] * 60000)
+                        leave_override_records.append((n, d, s, roster[(n, d, s)]))
+
     for n in all_staff:
         is_fully_absent = df.iloc[n].get("Entire_Roster_Leave", False)
         has_secondary = df.iloc[n]["Secondary_Role"] != "None" and df.iloc[n]["Secondary_EFT"] > 0
@@ -705,38 +787,78 @@ def solve_roster(df, num_days, start_date, debug_flags):
             pd_count = len([d for d in pd_days_set if 0 <= d < num_days])
             final_shift_target = max(0, clinical_shifts_after_leave - pd_count - study_count)
             
-            if has_secondary and not debug_flags.get("ignore_eft"):
+            if has_secondary:
                 sec_base_raw = (secondary_eft * 80.0 * (num_days / 14.0)) / shift_length
                 sec_shifts_after_leave = int(math.floor(math.ceil(sec_base_raw) * fraction_present + 0.5))
                 sec_shift_target = min(sec_shifts_after_leave, final_shift_target)
                 
                 actual_sec_shifts = sum(role_secondary[(n, d, s)] for d in range(num_days) for s in range(3) if (n, d, s) in role_secondary)
-                sec_short = model.NewIntVar(0, 14, f'sec_short_{n}')
-                sec_over = model.NewIntVar(0, 14, f'sec_over_{n}')
+                sec_short = model.NewIntVar(0, num_days, f'sec_short_{n}')
+                sec_over = model.NewIntVar(0, num_days, f'sec_over_{n}')
                 model.Add(actual_sec_shifts == sec_shift_target - sec_short + sec_over)
-                fatigue_penalties.append(sec_short * 100000)
-                fatigue_penalties.append(sec_over * 100000)
+                if not relax_eft:
+                    critical_penalties.append(sec_short * 100000)
+                    critical_penalties.append(sec_over * 100000)
+                else:
+                    soft_fatigue_penalties.append(sec_short * 3000)
+                    soft_fatigue_penalties.append(sec_over * 3000)
             
-        if not debug_flags.get("ignore_eft"):
-            actual_shifts = sum(roster[(n, d, s)] for d in range(num_days) for s in range(3) if (n, d, s) in roster)
-            shortfall = model.NewIntVar(0, 14, f'eft_short_{n}')
-            overage = model.NewIntVar(0, 14, f'eft_over_{n}')
-            
-            model.Add(actual_shifts == final_shift_target - shortfall + overage)
-            fatigue_penalties.append(shortfall * 100000)
-            fatigue_penalties.append(overage * 100000)
+        actual_shifts = sum(roster[(n, d, s)] for d in range(num_days) for s in range(3) if (n, d, s) in roster)
+        shortfall = model.NewIntVar(0, num_days, f'eft_short_{n}')
+        overage = model.NewIntVar(0, num_days, f'eft_over_{n}')
+        
+        model.Add(actual_shifts == final_shift_target - shortfall + overage)
+        if not relax_eft:
+            critical_penalties.append(shortfall * 100000)
+            critical_penalties.append(overage * 100000)
+        else:
+            # Flexible EFT: gently stay close to contracted shifts without forcing rule crashes
+            soft_fatigue_penalties.append(shortfall * 3000)
+            soft_fatigue_penalties.append(overage * 3000)
 
-    if not debug_flags.get("ignore_fatigue"):
-        for n in all_staff:
-            raw_prior = df.iloc[n]["Prior_Consecutive_Days"]
-            prior_days = int(raw_prior) if pd.notna(raw_prior) else 0
-            last_shift = str(df.iloc[n]["Last_Shift_Type"]).strip().upper()
-            is_night_pool = df.iloc[n]["Night_Pool"]
+    # Fatigue, Transitions, 2-Day Minimum Rest, Block Cohesion & Forward Rotation
+    # Note: 2-day min rest (iso_off), no single-day shifts (iso_on), extra_blocks, and forward rotation
+    # are ALWAYS active even when hard consecutive/turnaround caps are relaxed!
+    for n in all_staff:
+        raw_prior = df.iloc[n]["Prior_Consecutive_Days"]
+        prior_days = int(raw_prior) if pd.notna(raw_prior) else 0
+        last_shift = str(df.iloc[n]["Last_Shift_Type"]).strip().upper()
+        is_night_pool = df.iloc[n]["Night_Pool"]
+        
+        pd_days_set = set(parse_days(str(df.iloc[n].get("PD_Leave_Days", ""))))
+        study_days_set = set(parse_days(str(df.iloc[n].get("Study_Leave_Days", ""))))
+        ext_days_set = set(parse_days(str(df.iloc[n].get("External_Working_Days", ""))))
+        
+        shift_length = 10.0 if is_night_pool else 8.0
+        total_eft_fatigue = df.iloc[n]["EFT"] + (df.iloc[n]["Secondary_EFT"] if df.iloc[n]["Secondary_Role"] != "None" else 0.0)
+        base_shifts_fatigue = math.ceil((total_eft_fatigue * 80.0) / shift_length)
+        
+        ext_count = len([d for d in ext_days_set if 0 <= d < num_days])
+        pd_count = len([d for d in pd_days_set if 0 <= d < num_days])
+        total_shifts_for_fatigue = base_shifts_fatigue + ext_count + pd_count
+        max_consec = int((total_shifts_for_fatigue / 2) + 1)
+                    
+        virtual_work_days_active = pd_days_set | ext_days_set
+        
+        is_active_vars = []
+        is_duty_vars = []
+        for d in range(num_days):
+            act_var = model.NewBoolVar(f'act_{n}_{d}')
+            if d in virtual_work_days_active:
+                model.Add(act_var == 1)
+            else:
+                model.Add(act_var == sum(roster[(n, d, s)] for s in range(3)))
+            is_active_vars.append(act_var)
             
-            pd_days_set = set(parse_days(str(df.iloc[n].get("PD_Leave_Days", ""))))
-            study_days_set = set(parse_days(str(df.iloc[n].get("Study_Leave_Days", ""))))
-            ext_days_set = set(parse_days(str(df.iloc[n].get("External_Working_Days", ""))))
-            
+            duty_var = model.NewBoolVar(f'duty_{n}_{d}')
+            if d in study_days_set:
+                model.Add(duty_var == 1)
+            else:
+                model.Add(duty_var == act_var)
+            is_duty_vars.append(duty_var)
+
+        if not relax_fatigue:
+            # Strict hard fatigue & transition rules (GEMINI.md Rule 5)
             for d in range(num_days - 1):
                 model.AddImplication(roster[(n, d, 0)], roster[(n, d+1, 2)].Not()) 
                 model.AddImplication(roster[(n, d, 1)], roster[(n, d+1, 2)].Not()) 
@@ -749,15 +871,6 @@ def solve_roster(df, num_days, start_date, debug_flags):
                     if sd - 1 >= 0: model.Add(roster[(n, sd-1, 2)] == 0)
                     if sd - 2 >= 0: model.Add(roster[(n, sd-2, 2)] == 0)
                 
-            shift_length = 10.0 if is_night_pool else 8.0
-            total_eft_fatigue = df.iloc[n]["EFT"] + (df.iloc[n]["Secondary_EFT"] if df.iloc[n]["Secondary_Role"] != "None" else 0.0)
-            base_shifts_fatigue = math.ceil((total_eft_fatigue * 80.0) / shift_length)
-            
-            ext_count = len([d for d in ext_days_set if 0 <= d < num_days])
-            pd_count = len([d for d in pd_days_set if 0 <= d < num_days])
-            total_shifts_for_fatigue = base_shifts_fatigue + ext_count + pd_count
-            max_consec = int((total_shifts_for_fatigue / 2) + 1)
-            
             for d in range(num_days - 4):
                 model.Add(sum(roster[(n, d+w, 2)] for w in range(5)) <= 4)
                 
@@ -766,26 +879,7 @@ def solve_roster(df, num_days, start_date, debug_flags):
                     for s in range(3): model.Add(roster[(n, 0, s)] == 0)
                 if num_days > 1:
                     for s in range(3): model.Add(roster[(n, 1, s)] == 0)
-                        
-            virtual_work_days_active = pd_days_set | ext_days_set
-            
-            is_active_vars = []
-            is_duty_vars = []
-            for d in range(num_days):
-                act_var = model.NewBoolVar(f'act_{n}_{d}')
-                if d in virtual_work_days_active:
-                    model.Add(act_var == 1)
-                else:
-                    model.Add(act_var == sum(roster[(n, d, s)] for s in range(3)))
-                is_active_vars.append(act_var)
-                
-                duty_var = model.NewBoolVar(f'duty_{n}_{d}')
-                if d in study_days_set:
-                    model.Add(duty_var == 1)
-                else:
-                    model.Add(duty_var == act_var)
-                is_duty_vars.append(duty_var)
-                
+
             for A in range(num_days):
                 for B in range(A + max_consec, num_days):
                     model.AddBoolOr([is_active_vars[A].Not(), is_active_vars[B].Not()] + [is_duty_vars[k].Not() for k in range(A+1, B)])
@@ -794,65 +888,117 @@ def solve_roster(df, num_days, start_date, debug_flags):
                 for B in range(num_days):
                     if B + prior_days >= max_consec:
                         model.AddBoolOr([is_active_vars[B].Not()] + [is_duty_vars[k].Not() for k in range(0, B)])
-            
-            w_minus_1 = 1 if prior_days > 0 else 0
-            if prior_days > 1:
-                w_minus_2 = 1
-            elif prior_days == -1:
-                w_minus_2 = 1 
-            else:
-                w_minus_2 = 0
-            
-            def past_active(d_idx):
-                if d_idx == -1: return w_minus_1
-                if d_idx == -2: return w_minus_2
-                return 0
-            
-            def past_duty(d_idx):
-                return past_active(d_idx)
-            
-            allow_fragmented = df.iloc[n]["Allow_Fragmented_Shifts"]
-            if not allow_fragmented:
-                internal_starts = []
-                for d in range(0, num_days):
-                    w_yest = past_active(d-1) if d-1 < 0 else is_active_vars[d-1]
-                    w_tod = is_active_vars[d]
-                    is_start = model.NewBoolVar(f'internal_start_{n}_day_{d}')
-                    model.Add(w_tod - w_yest <= is_start)
-                    internal_starts.append(is_start)
-                
-                extra_blocks = model.NewIntVar(0, 14, f'extra_blocks_{n}')
-                model.Add(sum(internal_starts) - 1 <= extra_blocks)
-                fatigue_penalties.append(extra_blocks * 400)
-                    
-                for d_idx in range(-1, num_days - 1):
-                    w0_duty = past_duty(d_idx-1) if d_idx-1 < 0 else is_duty_vars[d_idx-1]
-                    w1_duty = past_duty(d_idx) if d_idx < 0 else is_duty_vars[d_idx]
-                    w2_duty = past_duty(d_idx+1) if d_idx+1 < 0 else is_duty_vars[d_idx+1]
-                    
-                    w1_active = past_active(d_idx) if d_idx < 0 else is_active_vars[d_idx]
-                    
-                    iso_off = model.NewBoolVar(f'iso_off_n{n}_d{d_idx}')
-                    model.Add(w0_duty - w1_duty + w2_duty - 1 <= iso_off)
-                    fatigue_penalties.append(iso_off * 20000)
-                    
-                    iso_on = model.NewBoolVar(f'iso_on_n{n}_d{d_idx}')
-                    model.Add(w1_active - w0_duty - w2_duty <= iso_on)
-                    fatigue_penalties.append(iso_on * 20000)
+        else:
+            # Surgical fatigue cap relaxation: soften hard consecutive/turnaround limits with 15,000 pt penalty
+            # so only the unavoidable violation(s) bend while all other nurses remain protected
+            for d in range(num_days - 1):
+                v_29 = model.NewBoolVar(f'soft_29h_{n}_{d}')
+                model.Add(roster[(n, d, 0)] + roster[(n, d, 1)] + roster[(n, d+1, 2)] - 1 <= v_29)
+                critical_penalties.append(v_29 * 15000)
+                fatigue_override_records.append((n, f"29h rest rule on Day {d+1}->{d+2}", v_29))
 
-            if not is_night_pool:
-                for d in range(0, num_days):
-                    w_yest = past_active(d-1) if d-1 < 0 else is_active_vars[d-1]
-                    am_tod = roster[(n, d, 0)]
-                    bad_start = model.NewBoolVar(f'bad_start_n{n}_d{d}')
-                    model.Add(am_tod - w_yest <= bad_start)
-                    fatigue_penalties.append(bad_start * 8)
-                    
-                    w_tom = 0 if d+1 >= num_days else is_active_vars[d+1]
-                    pm_tod = roster[(n, d, 1)]
-                    bad_end = model.NewBoolVar(f'bad_end_n{n}_d{d}')
-                    model.Add(pm_tod - w_tom <= bad_end)
-                    fatigue_penalties.append(bad_end * 8)
+            if last_shift in ["AM", "PM"]:
+                critical_penalties.append(roster[(n, 0, 2)] * 15000)
+                fatigue_override_records.append((n, f"29h rest rule on Day 1 after {last_shift}", roster[(n, 0, 2)]))
+
+            for sd in (pd_days_set | study_days_set):
+                if 0 <= sd < num_days:
+                    if sd - 1 >= 0:
+                        critical_penalties.append(roster[(n, sd-1, 2)] * 15000)
+                        fatigue_override_records.append((n, f"48h pre-PD/Study ban on Day {sd}", roster[(n, sd-1, 2)]))
+                    if sd - 2 >= 0:
+                        critical_penalties.append(roster[(n, sd-2, 2)] * 15000)
+                        fatigue_override_records.append((n, f"48h pre-PD/Study ban on Day {sd-1}", roster[(n, sd-2, 2)]))
+
+            for d in range(num_days - 4):
+                v_nt = model.NewBoolVar(f'soft_nt5_{n}_{d}')
+                model.Add(sum(roster[(n, d+w, 2)] for w in range(5)) - 4 <= v_nt)
+                critical_penalties.append(v_nt * 15000)
+                fatigue_override_records.append((n, f">4 consecutive nights starting Day {d+1}", v_nt))
+
+            if last_shift == "NIGHT" and not is_night_pool:
+                for rec_d in [0, 1]:
+                    if rec_d < num_days:
+                        v_rec = model.NewBoolVar(f'soft_post_nt_{n}_{rec_d}')
+                        model.Add(sum(roster[(n, rec_d, s)] for s in range(3)) <= v_rec)
+                        critical_penalties.append(v_rec * 15000)
+                        fatigue_override_records.append((n, f"48h post-Night recovery on Day {rec_d+1}", v_rec))
+
+            for A in range(num_days):
+                for B in range(A + max_consec, num_days):
+                    v_mc = model.NewBoolVar(f'soft_mc_{n}_{A}_{B}')
+                    model.AddBoolOr([is_active_vars[A].Not(), is_active_vars[B].Not()] + [is_duty_vars[k].Not() for k in range(A+1, B)] + [v_mc])
+                    critical_penalties.append(v_mc * 15000)
+                    fatigue_override_records.append((n, f"Max {max_consec} consecutive shifts (Days {A+1}-{B+1})", v_mc))
+
+            if prior_days > 0:
+                for B in range(num_days):
+                    if B + prior_days >= max_consec:
+                        v_pr = model.NewBoolVar(f'soft_prior_mc_{n}_{B}')
+                        model.AddBoolOr([is_active_vars[B].Not()] + [is_duty_vars[k].Not() for k in range(0, B)] + [v_pr])
+                        critical_penalties.append(v_pr * 15000)
+                        fatigue_override_records.append((n, f"Prior consecutive ({prior_days}) + Day {B+1} > max {max_consec}", v_pr))
+        
+        w_minus_1 = 1 if prior_days > 0 else 0
+        if prior_days > 1:
+            w_minus_2 = 1
+        elif prior_days == -1:
+            w_minus_2 = 1 
+        else:
+            w_minus_2 = 0
+        
+        def past_active(d_idx):
+            if d_idx == -1: return w_minus_1
+            if d_idx == -2: return w_minus_2
+            return 0
+        
+        def past_duty(d_idx):
+            return past_active(d_idx)
+        
+        allow_fragmented = df.iloc[n]["Allow_Fragmented_Shifts"]
+        if not allow_fragmented:
+            internal_starts = []
+            for d in range(0, num_days):
+                w_yest = past_active(d-1) if d-1 < 0 else is_active_vars[d-1]
+                w_tod = is_active_vars[d]
+                is_start = model.NewBoolVar(f'internal_start_{n}_day_{d}')
+                model.Add(w_tod - w_yest <= is_start)
+                internal_starts.append(is_start)
+            
+            extra_blocks = model.NewIntVar(0, num_days, f'extra_blocks_{n}')
+            model.Add(sum(internal_starts) - 1 <= extra_blocks)
+            soft_fatigue_penalties.append(extra_blocks * 400)
+                
+            for d_idx in range(-1, num_days - 1):
+                w0_duty = past_duty(d_idx-1) if d_idx-1 < 0 else is_duty_vars[d_idx-1]
+                w1_duty = past_duty(d_idx) if d_idx < 0 else is_duty_vars[d_idx]
+                w2_duty = past_duty(d_idx+1) if d_idx+1 < 0 else is_duty_vars[d_idx+1]
+                
+                w1_active = past_active(d_idx) if d_idx < 0 else is_active_vars[d_idx]
+                
+                iso_off = model.NewBoolVar(f'iso_off_n{n}_d{d_idx}')
+                model.Add(w0_duty - w1_duty + w2_duty - 1 <= iso_off)
+                critical_penalties.append(iso_off * 20000)
+                iso_off_records.append((n, d_idx, iso_off))
+                
+                iso_on = model.NewBoolVar(f'iso_on_n{n}_d{d_idx}')
+                model.Add(w1_active - w0_duty - w2_duty <= iso_on)
+                critical_penalties.append(iso_on * 20000)
+                iso_on_records.append((n, d_idx, iso_on))
+
+        if not is_night_pool:
+            for d in range(0, num_days):
+                w_yest = past_active(d-1) if d-1 < 0 else is_active_vars[d-1]
+                am_tod = roster[(n, d, 0)]
+                bad_start = model.NewBoolVar(f'bad_start_n{n}_d{d}')
+                model.Add(am_tod - w_yest <= bad_start)
+                soft_fatigue_penalties.append(bad_start * 8)
+                
+                w_tom = 0 if d+1 >= num_days else is_active_vars[d+1]
+                pm_tod = roster[(n, d, 1)]
+                bad_end = model.NewBoolVar(f'bad_end_n{n}_d{d}')
+                model.Add(pm_tod - w_tom <= bad_end)
+                soft_fatigue_penalties.append(bad_end * 8)
 
     shift_mix_penalties = []
     granular_penalties = []
@@ -878,7 +1024,7 @@ def solve_roster(df, num_days, start_date, debug_flags):
                 model.Add(roster[(n, sd-1, 1)] <= is_le_study)
                 late_earlies.append(is_le_study)
             
-        excess_le = model.NewIntVar(0, 14, f'excess_le_{n}')
+        excess_le = model.NewIntVar(0, num_days, f'excess_le_{n}')
         model.Add(sum(late_earlies) - (num_days // 14) <= excess_le)
         penalties.append(excess_le * 40)
         penalties.extend(late_earlies)
@@ -944,14 +1090,57 @@ def solve_roster(df, num_days, start_date, debug_flags):
                 model.Add(dev >= -(am_shifts - pm_shifts))
                 shift_mix_penalties.append(dev * 4) 
 
-    model.Minimize(
-        sum(shift_mix_penalties) + sum(penalties) + sum(granular_penalties) + 
-        sum(leadership_penalties) + sum(staffing_level_penalties) + sum(fatigue_penalties)
-    )              
-    
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 15.0 
-    status = solver.Solve(model)
+    # --- TWO-STAGE SOLVER: PROTECT PSEUDO-HARD RULES FIRST, THEN OPTIMIZE PREFERENCES ---
+    critical_expr = sum(critical_penalties) if critical_penalties else 0
+    full_objective = (
+        critical_expr
+        + sum(shift_mix_penalties)
+        + sum(penalties)
+        + sum(granular_penalties)
+        + sum(leadership_penalties)
+        + sum(staffing_level_penalties)
+        + sum(soft_fatigue_penalties)
+    )
+
+    solver = None
+    status = cp_model.UNKNOWN
+
+    if critical_penalties:
+        # Stage 1: Drive EFT, 2-day rest, no single-day shifts, and any active overrides to their true minimum
+        model.Minimize(critical_expr)
+        solver1 = cp_model.CpSolver()
+        solver1.parameters.max_time_in_seconds = 6.0
+        status1 = solver1.Solve(model)
+
+        if status1 not in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
+            return None, None, solver1.StatusName(status1), {}
+
+        best_critical = int(round(solver1.ObjectiveValue()))
+        model.Add(critical_expr <= best_critical)
+
+        # Warm-start Stage 2 from Stage 1's clean structural solution
+        for var in roster.values():
+            model.AddHint(var, solver1.Value(var))
+        for var in role_primary.values():
+            model.AddHint(var, solver1.Value(var))
+        for var in role_secondary.values():
+            model.AddHint(var, solver1.Value(var))
+
+        # Stage 2: Optimize coverage priority, leadership, forward rotation, late-earlies, RDOs, and W1/W2 prefs
+        model.Minimize(full_objective)
+        solver2 = cp_model.CpSolver()
+        solver2.parameters.max_time_in_seconds = 12.0
+        status2 = solver2.Solve(model)
+
+        if status2 in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
+            solver, status = solver2, status2
+        else:
+            solver, status = solver1, status1
+    else:
+        model.Minimize(full_objective)
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = 15.0
+        status = solver.Solve(model)
     
     if status in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
         acting_leaders = set()
@@ -1002,19 +1191,28 @@ def solve_roster(df, num_days, start_date, debug_flags):
             actual_shifts_worked = 0
             
             for d in all_days:
-                assigned_shift = "" 
-                if d in pd_days_list: assigned_shift = "--- PD Leave ---"
+                assigned_shift = ""
+                worked_shift = None
+                for s in range(3):
+                    if (n, d, s) in roster and solver.Value(roster[(n, d, s)]) == 1:
+                        worked_shift = s
+                        break
+
+                if worked_shift is not None:
+                    actual_shifts_worked += 1
+                    s = worked_shift
+                    if (n, d, s) in role_secondary and solver.Value(role_secondary[(n, d, s)]) == 1:
+                        assigned_shift = f"{shift_names[s]} ({df.iloc[n]['Secondary_Role']})"
+                    else:
+                        assigned_shift = shift_names[s]
+                    if (n, d, s) in acting_leaders:
+                        assigned_shift += " (Shift Leader)"
+                    if d in valid_leave_list or d in pd_days_list or d in study_days_list or d in ext_days_list:
+                        assigned_shift += " (Leave Override)"
+                elif d in pd_days_list: assigned_shift = "--- PD Leave ---"
                 elif d in study_days_list: assigned_shift = "--- Study ---"
                 elif d in ext_days_list: assigned_shift = "--- External ---"
                 elif df.iloc[n].get("Entire_Roster_Leave", False) or d in valid_leave_list: assigned_shift = "--- Leave ---"
-                else:
-                    for s in range(3):
-                        if (n, d, s) in roster and solver.Value(roster[(n, d, s)]) == 1:
-                            actual_shifts_worked += 1
-                            if (n, d, s) in role_secondary and solver.Value(role_secondary[(n, d, s)]) == 1:
-                                assigned_shift = f"{shift_names[s]} ({df.iloc[n]['Secondary_Role']})"
-                            else: assigned_shift = shift_names[s]
-                            if (n, d, s) in acting_leaders: assigned_shift += " (Shift Leader)"
                 staff_row[day_headers[d]] = assigned_shift
             roster_output.append(staff_row)
             
@@ -1099,20 +1297,51 @@ def solve_roster(df, num_days, start_date, debug_flags):
         agency_am = []
         agency_pm = []
         agency_night = []
+        overflow_shifts = []
+        below_floor_shifts = []
+        en_cap_breaches = []
         
         for d in all_days:
             current_date = start_date + datetime.timedelta(days=d)
             is_weekend = current_date.weekday() >= 5
             is_pub_hol = current_date in vic_holidays
+            target_night = 4 if (is_weekend or is_pub_hol) else 3
+            h = day_headers[d]
             
-            short_am = max(0, 5 - am_totals[d])
-            agency_am.append(f"Short {short_am} (Agency)" if short_am > 0 else "Fully Staffed")
+            if am_totals[d] > 5:
+                agency_am.append(f"+{am_totals[d] - 5} Overflow ({am_totals[d]} Staff)")
+                overflow_shifts.append(f"{h} AM ({am_totals[d]} staff)")
+            else:
+                short_am = max(0, 5 - am_totals[d])
+                agency_am.append(f"Short {short_am} (Agency)" if short_am > 0 else "Fully Staffed")
+            if am_totals[d] < 4:
+                below_floor_shifts.append(f"{h} AM ({am_totals[d]}/4)")
             
-            short_pm = max(0, 5 - pm_totals[d])
-            agency_pm.append(f"Short {short_pm} (Agency)" if short_pm > 0 else "Fully Staffed")
+            if pm_totals[d] > 5:
+                agency_pm.append(f"+{pm_totals[d] - 5} Overflow ({pm_totals[d]} Staff)")
+                overflow_shifts.append(f"{h} PM ({pm_totals[d]} staff)")
+            else:
+                short_pm = max(0, 5 - pm_totals[d])
+                agency_pm.append(f"Short {short_pm} (Agency)" if short_pm > 0 else "Fully Staffed")
+            if pm_totals[d] < 4:
+                below_floor_shifts.append(f"{h} PM ({pm_totals[d]}/4)")
             
-            short_night = max(0, 4 - night_totals[d])
-            agency_night.append(f"Short {short_night} (Agency)" if short_night > 0 else "Fully Staffed")
+            if night_totals[d] > 4:
+                agency_night.append(f"+{night_totals[d] - 4} Overflow ({night_totals[d]} Staff)")
+                overflow_shifts.append(f"{h} Night ({night_totals[d]} staff)")
+            else:
+                short_night = max(0, 4 - night_totals[d])
+                agency_night.append(f"Short {short_night} (Agency)" if short_night > 0 else "Fully Staffed")
+            if night_totals[d] < target_night:
+                below_floor_shifts.append(f"{h} Night ({night_totals[d]}/{target_night})")
+
+            for s in range(3):
+                en_actual = sum(
+                    1 for n in all_staff
+                    if df.iloc[n]["Role"] == "EN/Learner" and solver.Value(roster[(n, d, s)]) == 1
+                )
+                if en_actual > 2:
+                    en_cap_breaches.append(f"{h} {shift_names[s]} ({en_actual} EN/Learners)")
             
         summary_row_am = {"Staff ID": "🚨 AM Shortfall", "Role": "AGENCY CHECK"}
         summary_row_pm = {"Staff ID": "🚨 PM Shortfall", "Role": "AGENCY CHECK"}
@@ -1124,9 +1353,40 @@ def solve_roster(df, num_days, start_date, debug_flags):
             summary_row_night[h] = agency_night[idx]
             
         summary_df = pd.DataFrame([summary_row_am, summary_row_pm, summary_row_night])
-        return pd.concat([result_df, summary_df], ignore_index=True), tally_df, solver.StatusName(status)
+
+        # Build concise clinical audit summary of any rule exceptions used
+        audit_info = {
+            "overflow_shifts": overflow_shifts,
+            "below_floor_shifts": below_floor_shifts,
+            "en_cap_breaches": en_cap_breaches,
+            "cross_pool_shifts": [
+                f"{df.iloc[n]['ID']} on {day_headers[d]} {shift_names[s]}"
+                for n, d, s, var in cross_pool_records if solver.Value(var) == 1
+            ],
+            "leave_overrides": [
+                f"{df.iloc[n]['ID']} on {day_headers[d]} {shift_names[s]}"
+                for n, d, s, var in leave_override_records if solver.Value(var) == 1
+            ],
+            "fatigue_overrides": [
+                f"{df.iloc[n]['ID']}: {desc}"
+                for n, desc, var in fatigue_override_records if solver.Value(var) == 1
+            ],
+            "iso_on_list": [
+                f"{df.iloc[n]['ID']} (Day {d_idx + 1})"
+                for n, d_idx, var in iso_on_records if solver.Value(var) == 1
+            ],
+            "iso_off_list": [
+                f"{df.iloc[n]['ID']} (Day {d_idx + 1})"
+                for n, d_idx, var in iso_off_records if solver.Value(var) == 1
+            ],
+            "eft_variance_staff": [
+                f"{row['Staff ID']} ({row['Variance']:+d})"
+                for _, row in tally_df.iterrows() if row["Variance"] != 0
+            ],
+        }
+        return pd.concat([result_df, summary_df], ignore_index=True), tally_df, solver.StatusName(status), audit_info
     else:
-        return None, None, solver.StatusName(status)
+        return None, None, solver.StatusName(status), {}
 
 
 # ----------------------------------------
@@ -1224,8 +1484,19 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
             "max_consec": max_consec,
         })
 
+    allow_ceiling_overflow = bool(debug_flags.get("allow_ceiling_overflow", False))
+    relax_floor_limits = bool(debug_flags.get("relax_floor_limits") or debug_flags.get("ignore_coverage"))
+    relax_en_cap = bool(debug_flags.get("relax_en_cap", False))
+    relax_night_pool = bool(debug_flags.get("relax_night_pool") or debug_flags.get("ignore_night_pool"))
+    relax_leave = bool(debug_flags.get("relax_leave") or debug_flags.get("ignore_leave"))
+    relax_fatigue = bool(debug_flags.get("relax_fatigue") or debug_flags.get("ignore_fatigue"))
+
+    am_cap = 6 if allow_ceiling_overflow else 5
+    pm_cap = 6 if allow_ceiling_overflow else 5
+    night_cap = 5 if allow_ceiling_overflow else 4
+
     # --- LAYER 1A: SINGLE-STAFF HARD PARADOX CHECKS ---
-    if not debug_flags.get("ignore_fatigue"):
+    if not relax_fatigue:
         for info in staff_info:
             fixed_active = info["pd_set"] | info["ext_set"]
             fixed_duty = fixed_active | info["study_set"]
@@ -1261,7 +1532,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                         break
 
     # --- LAYER 1B: PER-DAY COVERAGE & AVAILABILITY CHECKS ---
-    if not debug_flags.get("ignore_coverage"):
+    if not relax_floor_limits:
         for d in all_days:
             current_date = start_date + datetime.timedelta(days=d)
             is_weekend = current_date.weekday() >= 5
@@ -1279,7 +1550,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
 
                 if info["entire_leave"]:
                     day_reason = night_reason = "Entire Roster Leave"
-                elif not debug_flags.get("ignore_leave"):
+                elif not relax_leave:
                     if d in info["approved_set"]:
                         day_reason = night_reason = "Approved Leave"
                     elif d in info["pd_set"]:
@@ -1291,7 +1562,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                     elif d in info["unavail_dow_days"]:
                         day_reason = night_reason = f"Unavailable on {current_date.strftime('%A')}s"
 
-                if not debug_flags.get("ignore_fatigue"):
+                if not relax_fatigue:
                     fixed_duty = info["pd_set"] | info["ext_set"] | info["study_set"]
                     # Check if prior consecutive days + unbroken fixed duty block day d completely
                     if info["prior_days"] > 0 and d + info["prior_days"] >= info["max_consec"]:
@@ -1315,7 +1586,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                             break
 
                 is_en = info["role"] == "EN/Learner"
-                if not debug_flags.get("ignore_night_pool"):
+                if not relax_night_pool:
                     if info["is_night_pool"]:
                         if night_reason is None:
                             (avail_night_en if is_en else avail_night_non_en).append(info["id"])
@@ -1332,9 +1603,9 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                     if night_reason is None:
                         (avail_night_en if is_en else avail_night_non_en).append(info["id"])
 
-            if not debug_flags.get("ignore_night_pool"):
+            if not relax_night_pool:
                 total_day_avail = len(avail_day_non_en) + len(avail_day_en)
-                eff_day_cap = len(avail_day_non_en) + min(len(avail_day_en), 4)
+                eff_day_cap = total_day_avail if relax_en_cap else (len(avail_day_non_en) + min(len(avail_day_en), 4))
                 if eff_day_cap < 8:
                     reason_txt = ", ".join(blocked_day_reasons[:6])
                     if len(blocked_day_reasons) > 6:
@@ -1353,7 +1624,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                         )
 
                 total_night_avail = len(avail_night_non_en) + len(avail_night_en)
-                eff_night_cap = len(avail_night_non_en) + min(len(avail_night_en), 2)
+                eff_night_cap = total_night_avail if relax_en_cap else (len(avail_night_non_en) + min(len(avail_night_en), 2))
                 if eff_night_cap < target_night:
                     reason_txt = ", ".join(blocked_night_reasons[:6])
                     if len(blocked_night_reasons) > 6:
@@ -1375,7 +1646,11 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                 total_needed = 8 + target_night
                 avail_union_non_en = set(avail_day_non_en) | set(avail_night_non_en)
                 avail_union_en = set(avail_day_en) | set(avail_night_en)
-                eff_total = len(avail_union_non_en) + min(len(avail_union_en), 6)
+                eff_total = (
+                    len(avail_union_non_en) + len(avail_union_en)
+                    if relax_en_cap
+                    else len(avail_union_non_en) + min(len(avail_union_en), 6)
+                )
                 if eff_total < total_needed:
                     day_conflicts.append(
                         f"**{fmt_day(d)} — All shifts**: Needs at least {total_needed} total staff "
@@ -1413,22 +1688,22 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
             pm_sum = sum(roster[(n, d, 1)] for n in all_staff)
             night_sum = sum(roster[(n, d, 2)] for n in all_staff)
 
-            diag_model.Add(am_sum <= 5)
-            diag_model.Add(pm_sum <= 5)
-            diag_model.Add(night_sum <= 4)
+            diag_model.Add(am_sum <= am_cap)
+            diag_model.Add(pm_sum <= pm_cap)
+            diag_model.Add(night_sum <= night_cap)
 
-            if not debug_flags.get("ignore_coverage"):
+            if not relax_floor_limits:
                 lit_am = add_assumption(
                     f"a_am_{d}", "day",
                     f"{fmt_day(d)} — AM shift minimum floor (needs at least 4 staff)",
-                    "Ignore Minimum Staff Levels (Floor Limits)",
+                    "Allow Shifts Below Floor (Short-Staffed Mode)",
                 )
                 diag_model.Add(am_sum >= 4).OnlyEnforceIf(lit_am)
 
                 lit_pm = add_assumption(
                     f"a_pm_{d}", "day",
                     f"{fmt_day(d)} — PM shift minimum floor (needs at least 4 staff)",
-                    "Ignore Minimum Staff Levels (Floor Limits)",
+                    "Allow Shifts Below Floor (Short-Staffed Mode)",
                 )
                 diag_model.Add(pm_sum >= 4).OnlyEnforceIf(lit_pm)
 
@@ -1436,31 +1711,32 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                 lit_nt = add_assumption(
                     f"a_nt_{d}", "day",
                     f"{fmt_day(d)} — Night shift minimum floor (needs at least {target_night} staff{wknd_note})",
-                    "Ignore Minimum Staff Levels (Floor Limits)",
+                    "Allow Shifts Below Floor (Short-Staffed Mode)",
                 )
                 diag_model.Add(night_sum >= target_night).OnlyEnforceIf(lit_nt)
 
+            if not relax_en_cap:
                 for s in range(3):
                     en_vars = [roster[(n, d, s)] for n in all_staff if staff_info[n]["role"] == "EN/Learner"]
                     if len(en_vars) > 2:
                         lit_en = add_assumption(
                             f"a_en_{d}_{s}", "day",
                             f"{fmt_day(d)} — {shift_names[s]} shift max 2 EN/Learner limit",
-                            "Ignore Minimum Staff Levels (Floor Limits)",
+                            "Allow >2 EN/Learner per Shift",
                         )
                         diag_model.Add(sum(en_vars) <= 2).OnlyEnforceIf(lit_en)
 
         # Night pool separation (grouped into 2 clean assumptions)
-        if not debug_flags.get("ignore_night_pool"):
+        if not relax_night_pool:
             lit_day_no_nt = add_assumption(
                 "a_pool_day_no_night", "rule",
                 "Night Pool separation: Day staff cannot be assigned to Night shifts",
-                "Ignore Night Pool Separation",
+                "Allow Cross-Pool Shifts (Emergency Cover)",
             )
             lit_nt_no_day = add_assumption(
                 "a_pool_night_no_day", "rule",
                 "Night Pool separation: Night Pool staff cannot be assigned to AM/PM shifts",
-                "Ignore Night Pool Separation",
+                "Allow Cross-Pool Shifts (Emergency Cover)",
             )
             for info in staff_info:
                 n = info["n"]
@@ -1484,7 +1760,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                     for s in range(3):
                         diag_model.Add(roster[(n, d, s)] == 0).OnlyEnforceIf(lit_full)
 
-            if not debug_flags.get("ignore_leave"):
+            if not relax_leave:
                 unavail_days = (
                     info["approved_set"]
                     | info["pd_set"]
@@ -1508,14 +1784,14 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                     lit_leave = add_assumption(
                         f"a_leave_{n}", "staff",
                         f"**{info['label']}**: Unavailable due to {'; '.join(parts)}",
-                        "Ignore Approved Leave",
+                        "Allow Working on Leave / Unavailable Days (Last Resort)",
                     )
                     for d in unavail_days:
                         for s in range(3):
                             diag_model.Add(roster[(n, d, s)] == 0).OnlyEnforceIf(lit_leave)
 
         # Fatigue & Transitions (assumption-guarded per staff & rule)
-        if not debug_flags.get("ignore_fatigue"):
+        if not relax_fatigue:
             for info in staff_info:
                 n = info["n"]
                 prior_days = info["prior_days"]
@@ -1526,11 +1802,11 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                 max_consec = info["max_consec"]
 
                 # 29-hour rest ban across days
-                if debug_flags.get("ignore_night_pool"):
+                if relax_night_pool:
                     lit_29h = add_assumption(
                         f"a_29h_{n}", "staff",
                         f"**{info['label']}**: 29-hour rest rule (cannot work Night the day after AM/PM)",
-                        "Ignore Fatigue & Rest Rules",
+                        "Relax Hard Consecutive-Shift & Turnaround Caps (Keep 2-Day Rest)",
                     )
                     for d in range(num_days - 1):
                         diag_model.AddBoolOr([roster[(n, d, 0)].Not(), roster[(n, d + 1, 2)].Not()]).OnlyEnforceIf(lit_29h)
@@ -1542,7 +1818,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                     lit_48h = add_assumption(
                         f"a_48h_{n}", "staff",
                         f"**{info['label']}**: 48-hour no-Night ban before PD/Study Leave ({pd_study_txt})",
-                        "Ignore Fatigue & Rest Rules",
+                        "Relax Hard Consecutive-Shift & Turnaround Caps (Keep 2-Day Rest)",
                     )
                     for sd in pd_study:
                         if sd - 1 >= 0:
@@ -1551,11 +1827,11 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                             diag_model.Add(roster[(n, sd - 2, 2)] == 0).OnlyEnforceIf(lit_48h)
 
                 # Max 4 consecutive Night shifts
-                if num_days >= 5 and (is_night_pool or debug_flags.get("ignore_night_pool")):
+                if num_days >= 5 and (is_night_pool or relax_night_pool):
                     lit_nt4 = add_assumption(
                         f"a_nt4_{n}", "staff",
                         f"**{info['label']}**: Max 4 consecutive Night shifts fatigue limit",
-                        "Ignore Fatigue & Rest Rules",
+                        "Relax Hard Consecutive-Shift & Turnaround Caps (Keep 2-Day Rest)",
                     )
                     for d in range(num_days - 4):
                         diag_model.Add(sum(roster[(n, d + w, 2)] for w in range(5)) <= 4).OnlyEnforceIf(lit_nt4)
@@ -1583,7 +1859,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                     lit_mc = add_assumption(
                         f"a_mc_{n}", "staff",
                         f"**{info['label']}**: Max {max_consec} consecutive shifts limit (including PD/External & sandwiched Study days)",
-                        "Ignore Fatigue & Rest Rules",
+                        "Relax Hard Consecutive-Shift & Turnaround Caps (Keep 2-Day Rest)",
                     )
                     for a_day in range(num_days):
                         for b_day in range(a_day + max_consec, num_days):
@@ -1602,7 +1878,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                     lit_prior = add_assumption(
                         f"a_prior_{n}", "staff",
                         f"**{info['label']}**: Handover rule (Prior Consecutive Days = {prior_days}, Last Shift = {last_shift or 'None'})",
-                        "Ignore Fatigue & Rest Rules",
+                        "Relax Hard Consecutive-Shift & Turnaround Caps (Keep 2-Day Rest)",
                     )
                     if last_shift in ("AM", "PM"):
                         diag_model.Add(roster[(n, 0, 2)] == 0).OnlyEnforceIf(lit_prior)
@@ -1645,7 +1921,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
 
             for hint in hint_set:
                 suggestions.append(
-                    f"To test or temporarily bypass this conflict, try ticking **\"{hint}\"** in the Constraint Troubleshooter sidebar."
+                    f"To bend only this rule without breaking others, tick **\"{hint}\"** under **Flexible Rulesets** in the sidebar."
                 )
 
     # Craft clear, helpful headline summary
@@ -1676,11 +1952,11 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
             )
         if day_conflicts:
             suggestions.append(
-                "Review Approved Leave / Unavailable Days on the highlighted day(s), or tick **\"Ignore Minimum Staff Levels (Floor Limits)\"** in the sidebar to see where Agency cover is needed."
+                "Review Approved Leave / Unavailable Days on the highlighted day(s), or tick **\"Allow Shifts Below Floor (Short-Staffed Mode)\"** in the sidebar to see where Agency cover is needed."
             )
         if not suggestions:
             suggestions.append(
-                "Use the **Constraint Troubleshooter** checkboxes in the sidebar one by one to isolate which rule is blocking the roster."
+                "Use the **Flexible Rulesets** checkboxes in the sidebar one by one to isolate which rule is blocking the roster."
             )
 
     return {
@@ -1821,6 +2097,66 @@ def render_diagnostic_report(diag):
         st.info("**💡 Suggested Next Steps:**\n" + "\n".join(f"- {s}" for s in diag["suggestions"]))
 
 
+def render_audit_summary(audit_info, debug_flags):
+    """Display a transparent plain-English summary of any rule exceptions used in the generated roster."""
+    any_override_enabled = any(debug_flags.values())
+    exceptions = []
+
+    if audit_info.get("overflow_shifts"):
+        shifts = audit_info["overflow_shifts"]
+        exceptions.append(
+            f"**+1 Shift Ceiling Overflow ({len(shifts)} shift(s)):** {', '.join(shifts)}"
+        )
+    if audit_info.get("below_floor_shifts"):
+        shifts = audit_info["below_floor_shifts"]
+        exceptions.append(
+            f"**Below Floor Limits ({len(shifts)} shift(s)):** {', '.join(shifts)}"
+        )
+    if audit_info.get("en_cap_breaches"):
+        shifts = audit_info["en_cap_breaches"]
+        exceptions.append(
+            f"**>2 EN/Learner per Shift ({len(shifts)} shift(s)):** {', '.join(shifts)}"
+        )
+    if audit_info.get("cross_pool_shifts"):
+        shifts = audit_info["cross_pool_shifts"]
+        exceptions.append(
+            f"**Cross-Pool Shifts ({len(shifts)}):** {', '.join(shifts)}"
+        )
+    if audit_info.get("leave_overrides"):
+        shifts = audit_info["leave_overrides"]
+        exceptions.append(
+            f"**Leave / Unavailable Overrides ({len(shifts)}):** {', '.join(shifts)}"
+        )
+    if audit_info.get("fatigue_overrides"):
+        items = audit_info["fatigue_overrides"]
+        exceptions.append(
+            f"**Hard Fatigue Cap Exceptions ({len(items)}):** {', '.join(items[:8])}"
+            + (f", and {len(items) - 8} more" if len(items) > 8 else "")
+        )
+
+    iso_on = audit_info.get("iso_on_list", [])
+    iso_off = audit_info.get("iso_off_list", [])
+    eft_var = audit_info.get("eft_variance_staff", [])
+
+    if exceptions or any_override_enabled or iso_on or iso_off or eft_var:
+        lines = []
+        if exceptions:
+            lines.extend(f"- {e}" for e in exceptions)
+        elif any_override_enabled:
+            lines.append("- No rule exceptions were needed — all standard clinical rules were met!")
+
+        rest_parts = []
+        rest_parts.append(f"Single-day shifts: **{len(iso_on)}**" + (f" ({', '.join(iso_on[:5])})" if iso_on else ""))
+        rest_parts.append(f"1-day rest breaks: **{len(iso_off)}**" + (f" ({', '.join(iso_off[:5])})" if iso_off else ""))
+        rest_parts.append(f"EFT variance staff: **{len(eft_var)}**" + (f" ({', '.join(eft_var[:5])})" if eft_var else ""))
+        lines.append(f"- **Core Rule Integrity Check:** {' | '.join(rest_parts)}")
+
+        if exceptions or iso_on or iso_off or eft_var:
+            st.info("**📋 Rule Exceptions & Clinical Integrity Summary:**\n" + "\n".join(lines))
+        else:
+            st.success("**✅ Clinical Integrity Summary:**\n" + "\n".join(lines))
+
+
 def run_app():
     st.set_page_config(layout="wide", page_title="Ward Rostering Engine")
 
@@ -1855,6 +2191,52 @@ def run_app():
         st.session_state.get(fortnight_key),
         st.session_state.get(profile_key),
     )
+
+    with st.sidebar:
+        st.header("Roster Settings")
+        start_date = st.date_input("Roster Start Date", datetime.date.today())
+        roster_days = st.slider("Roster Length (Days)", min_value=14, max_value=182, value=14, step=7)
+
+        st.markdown("---")
+        st.header("🛠️ Flexible Rulesets")
+        st.caption(
+            "Each option bends **only** that specific rule by the minimum amount needed, "
+            "while keeping 2-day minimum rest, block cohesion, and all other rules intact."
+        )
+        debug_flags = {
+            "allow_ceiling_overflow": st.checkbox(
+                "Allow +1 Shift Overflow (Max 6 AM/PM, 5 Night)",
+                help="Use when the ward is over-contracted (low leave). Heavily penalized so 6-staff shifts only occur on the exact 1-2 days needed.",
+            ),
+            "relax_floor_limits": st.checkbox(
+                "Allow Shifts Below Floor (Short-Staffed Mode)",
+                help="Spreads unavoidable shortages gently (avoiding 0/1-staff shifts) while keeping EN/Learner caps and 2-day rest intact.",
+            ),
+            "relax_en_cap": st.checkbox(
+                "Allow >2 EN/Learner per Shift",
+                help="Only allows a 3rd EN/Learner on the exact shift(s) where RN/ANUM cover is unavailable.",
+            ),
+            "relax_night_pool": st.checkbox(
+                "Allow Cross-Pool Shifts (Emergency Cover)",
+                help="Heavily penalized so only the minimum cross-pool shifts needed are scheduled.",
+            ),
+            "relax_fatigue": st.checkbox(
+                "Relax Hard Consecutive-Shift & Turnaround Caps (Keep 2-Day Rest)",
+                help="Softens hard consecutive/turnaround caps only where unavoidable, while still enforcing 2-day minimum rest and no single-day shifts.",
+            ),
+            "relax_eft": st.checkbox(
+                "Allow Flexible EFT Targets (Softened)",
+                help="Softens EFT from strict to flexible while still keeping staff close to contracted shifts.",
+            ),
+            "relax_leave": st.checkbox(
+                "Allow Working on Leave / Unavailable Days (Last Resort)",
+                help="Heavily penalized (60,000 pts) so leave is only overridden if mathematically unavoidable.",
+            ),
+            "ignore_leadership": st.checkbox(
+                "Relax Leadership & Gender Mix Penalties",
+                help="Disables soft leadership and female-on-shift penalties.",
+            ),
+        }
 
     # --- WARD CAPACITY DASHBOARD ---
     def parse_days_length(day_string):
@@ -1899,18 +2281,23 @@ def run_app():
         else:
             total_day_shifts_needed += target
 
+    day_capacity = 168 if debug_flags["allow_ceiling_overflow"] else 140
+    night_capacity = 70 if debug_flags["allow_ceiling_overflow"] else 56
+
     col_a, col_b, col_c = st.columns(3)
     col_a.metric(
         "Total Day Shifts Contracted",
         total_day_shifts_needed,
-        delta=f"{140 - total_day_shifts_needed} Empty Ward Slots",
-        delta_color="normal" if 140 >= total_day_shifts_needed else "inverse",
+        delta=f"{day_capacity - total_day_shifts_needed} Empty Ward Slots"
+        + (" (Overflow Cap)" if debug_flags["allow_ceiling_overflow"] else ""),
+        delta_color="normal" if day_capacity >= total_day_shifts_needed else "inverse",
     )
     col_b.metric(
         "Total Night Shifts Contracted",
         total_night_shifts_needed,
-        delta=f"{56 - total_night_shifts_needed} Empty Ward Slots",
-        delta_color="normal" if 56 >= total_night_shifts_needed else "inverse",
+        delta=f"{night_capacity - total_night_shifts_needed} Empty Ward Slots"
+        + (" (Overflow Cap)" if debug_flags["allow_ceiling_overflow"] else ""),
+        delta_color="normal" if night_capacity >= total_night_shifts_needed else "inverse",
     )
 
     if total_night_eft > 6.3:
@@ -1926,29 +2313,25 @@ def run_app():
     col_c.metric(f"{eft_color} Night Pool Capacity", f"{total_night_eft:.2f} EFT", delta=eft_status, delta_color="off")
 
     if total_day_shifts_needed > 140 or total_night_shifts_needed > 56:
-        st.error(
-            "🚨 **WARNING: Ward Over-Contracted!** Your staff legally require more shifts than the physical ward can hold. "
-            "You MUST use the Troubleshooter to bypass the shift ceilings, or the roster will crash."
-        )
+        if not debug_flags["allow_ceiling_overflow"]:
+            st.warning(
+                "⚠️ **Ward Over-Contracted:** Contracted shifts exceed the standard ward cap (140 Day / 56 Night). "
+                "Tick **\"Allow +1 Shift Overflow (Max 6 AM/PM, 5 Night)\"** under **Flexible Rulesets** in the sidebar "
+                "to permit 6-staff shifts only on the minimum days needed without breaking other rules."
+            )
+        elif total_day_shifts_needed <= 168 and total_night_shifts_needed <= 70:
+            st.info(
+                "ℹ️ **+1 Shift Overflow Mode Active:** Up to 6 AM/PM or 5 Night staff will be rostered only on the "
+                "minimum shifts required to meet contracted EFT, while keeping all other clinical rules intact."
+            )
+        else:
+            st.error(
+                "🚨 **WARNING: Ward Over-Contracted Even With +1 Overflow!** Contracted shifts exceed the +1 overflow "
+                "capacity (168 Day / 70 Night). Request additional leave or also tick **\"Allow Flexible EFT Targets (Softened)\"**."
+            )
     # -----------------------------------
 
     st.markdown("---")
-
-    with st.sidebar:
-        st.header("Roster Settings")
-        start_date = st.date_input("Roster Start Date", datetime.date.today())
-        roster_days = st.slider("Roster Length (Days)", min_value=14, max_value=182, value=14, step=7)
-
-        st.markdown("---")
-        st.header("🛠️ Constraint Troubleshooter")
-        debug_flags = {
-            "ignore_coverage": st.checkbox("Ignore Minimum Staff Levels (Floor Limits)"),
-            "ignore_leadership": st.checkbox("Ignore Leadership Minimums"),
-            "ignore_fatigue": st.checkbox("Ignore Fatigue & Rest Rules"),
-            "ignore_leave": st.checkbox("Ignore Approved Leave"),
-            "ignore_eft": st.checkbox("Ignore Contract EFT Targets"),
-            "ignore_night_pool": st.checkbox("Ignore Night Pool Separation"),
-        }
 
     st.subheader("Staff Pool Management")
 
@@ -2045,11 +2428,12 @@ def run_app():
             )
         else:
             with st.spinner("Calculating optimal shifts..."):
-                result_df, tally_df, solver_status = solve_roster(
+                result_df, tally_df, solver_status, audit_info = solve_roster(
                     edited_df, roster_days, start_date, debug_flags
                 )
                 if result_df is not None:
                     st.success("Roster Generated Successfully!")
+                    render_audit_summary(audit_info, debug_flags)
 
                     st.subheader("📋 Staff Contract Tally")
                     st.dataframe(tally_df, use_container_width=True)
@@ -2093,4 +2477,5 @@ def run_app():
 
 if __name__ == "__main__":
     run_app()
+
 
