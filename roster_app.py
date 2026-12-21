@@ -203,6 +203,78 @@ def merge_tab_edits(base_df, fortnight_state=None, profile_state=None):
     return merged[original_columns]
 
 
+def parse_unavailable_dow(raw_str, num_days, start_date):
+    """Parse Unavailable_DOW / No_AM_DOW / No_PM_DOW entries into 0-indexed day sets.
+    Supports three comma-separated formats (mix-and-match allowed):
+      1. Specific day numbers 1..num_days (e.g. '8' for Monday of Week 2, or '1, 8, 12')
+      2. Week-specific weekdays (e.g. 'W2 Mon', 'W2 Monday', 'Week 2 Monday')
+      3. Recurring weekdays across all weeks (e.g. 'Monday', 'Mon', 'Tuesday, Thu')
+    Returns (blocked_day_indices: set[int], errors: list[str])."""
+    if pd.isna(raw_str):
+        return set(), []
+    val_str = str(raw_str).strip()
+    if not val_str or val_str.lower() == "nan":
+        return set(), []
+
+    blocked = set()
+    errors = []
+    max_weeks = math.ceil(num_days / 7)
+
+    for raw_tok in val_str.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+
+        # Format 1: Day number (1..num_days)
+        if re.fullmatch(r"-?\d+", tok):
+            day_num = int(tok)
+            if 1 <= day_num <= num_days:
+                blocked.add(day_num - 1)
+            else:
+                errors.append(
+                    f"Day {day_num} is outside the {num_days}-day roster (must be between 1 and {num_days})."
+                )
+            continue
+
+        # Format 2: Week-specific weekday (e.g. 'W2 Mon', 'W2 Monday', 'Week 2 Mon')
+        week_match = re.fullmatch(r"(?:w|week\s*)(\d+)\s+([a-zA-Z]+)", tok, flags=re.IGNORECASE)
+        if week_match:
+            week_num = int(week_match.group(1))
+            day_tok = week_match.group(2).lower()
+            if week_num < 1 or week_num > max_weeks:
+                errors.append(
+                    f"Week {week_num} in '{tok}' is outside the {num_days}-day roster (use W1–W{max_weeks})."
+                )
+                continue
+            if day_tok not in WEEKDAY_TOKENS:
+                errors.append(
+                    f"'{tok}' has unrecognized weekday '{week_match.group(2)}' (use e.g. 'W2 Mon' or 'W2 Monday')."
+                )
+                continue
+            abbrev = day_tok[:3]
+            for d in range((week_num - 1) * 7, min(week_num * 7, num_days)):
+                if (start_date + datetime.timedelta(days=d)).strftime("%a").lower() == abbrev:
+                    blocked.add(d)
+                    break
+            continue
+
+        # Format 3: Recurring weekday name or abbreviation (e.g. 'Monday' or 'Mon')
+        low = tok.lower()
+        if low in WEEKDAY_TOKENS:
+            abbrev = low[:3]
+            for d in range(num_days):
+                if (start_date + datetime.timedelta(days=d)).strftime("%a").lower() == abbrev:
+                    blocked.add(d)
+            continue
+
+        errors.append(
+            f"'{tok}' is not recognized. Use day numbers 1–{num_days} (e.g. '8' for Week 2 Mon), "
+            f"week-specific weekdays (e.g. 'W2 Mon'), or recurring weekdays (e.g. 'Monday' or 'Mon')."
+        )
+
+    return blocked, errors
+
+
 def validate_roster_inputs(df, num_days, start_date):
     """Pre-flight validation before running the CP-SAT solver.
     Returns (errors, warnings) where errors are blocking typos/invalid entries
@@ -400,32 +472,15 @@ def validate_roster_inputs(df, num_days, start_date):
                         f"**{staff_label} — {pref_label}**: '{clean_entry}' has extra words. Separate multiple preferences with commas (e.g. 'Mon AM, Tue PM')."
                     )
 
-        # 7. Weekday-list fields (Unavailable_DOW, No_AM_DOW, No_PM_DOW)
+        # 7. Unavailable / DOW fields (accepts day numbers 1..num_days, 'W2 Mon', or recurring weekdays)
         for dow_col, dow_label in [
             ("Unavailable_DOW", "Unavailable Days"),
             ("No_AM_DOW", "No AM Days"),
             ("No_PM_DOW", "No PM Days"),
         ]:
-            raw_dow = row.get(dow_col, "")
-            if pd.isna(raw_dow):
-                continue
-            dow_str = str(raw_dow).strip()
-            if not dow_str or dow_str.lower() == "nan":
-                continue
-            for tok in dow_str.split(","):
-                clean_tok = tok.strip()
-                if not clean_tok:
-                    continue
-                low = clean_tok.lower()
-                if low not in FULL_WEEKDAYS:
-                    if low in WEEKDAY_TOKENS:
-                        errors.append(
-                            f"**{staff_label} — {dow_label}**: '{clean_tok}' is abbreviated. Please write the full weekday name (e.g. 'Monday') so the solver recognizes it."
-                        )
-                    else:
-                        errors.append(
-                            f"**{staff_label} — {dow_label}**: '{clean_tok}' is not a valid weekday name (use full names like 'Monday, Wednesday')."
-                        )
+            _, dow_errs = parse_unavailable_dow(row.get(dow_col, ""), num_days, start_date)
+            for err_msg in dow_errs:
+                errors.append(f"**{staff_label} — {dow_label}**: {err_msg}")
 
     return errors, warnings
 
@@ -733,13 +788,7 @@ def solve_roster(df, num_days, start_date, debug_flags):
         
         unavailable_days = set(parse_days(leave_str)) | study_days_set | pd_days_set | ext_days_set
 
-        dow_str = str(df.iloc[n]["Unavailable_DOW"]).lower()
-        dow_days = set()
-        if dow_str and dow_str != "nan":
-            for d in all_days:
-                current_date = start_date + datetime.timedelta(days=d)
-                if current_date.strftime("%A").lower() in dow_str:
-                    dow_days.add(d)
+        dow_days, _ = parse_unavailable_dow(df.iloc[n]["Unavailable_DOW"], num_days, start_date)
 
         all_blocked_days = {d for d in (unavailable_days | dow_days) if 0 <= d < num_days}
         if not relax_leave:
@@ -1450,13 +1499,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
         pd_set = {d for d in parse_days_local(row.get("PD_Leave_Days", "")) if 0 <= d < num_days}
         study_set = {d for d in parse_days_local(row.get("Study_Leave_Days", "")) if 0 <= d < num_days}
         ext_set = {d for d in parse_days_local(row.get("External_Working_Days", "")) if 0 <= d < num_days}
-        dow_str = str(row.get("Unavailable_DOW", "")).lower()
-        if dow_str == "nan":
-            dow_str = ""
-        unavail_dow_days = {
-            d for d in all_days
-            if dow_str and (start_date + datetime.timedelta(days=d)).strftime("%A").lower() in dow_str
-        }
+        unavail_dow_days, _ = parse_unavailable_dow(row.get("Unavailable_DOW", ""), num_days, start_date)
 
         shift_length = 10.0 if is_night_pool else 8.0
         total_eft_fatigue = float(row["EFT"]) + (
@@ -1560,7 +1603,7 @@ def diagnose_infeasibility(df, num_days, start_date, debug_flags, solver_status=
                     elif d in info["ext_set"]:
                         day_reason = night_reason = "External/CNM Day"
                     elif d in info["unavail_dow_days"]:
-                        day_reason = night_reason = f"Unavailable on {current_date.strftime('%A')}s"
+                        day_reason = night_reason = f"Unavailable Days ({info['unavail_dow_raw']})"
 
                 if not relax_fatigue:
                     fixed_duty = info["pd_set"] | info["ext_set"] | info["study_set"]
@@ -2033,7 +2076,8 @@ def build_column_config():
             "Last Shift Type", options=["None", "AM", "PM", "Night"]
         ),
         "Unavailable_DOW": st.column_config.TextColumn(
-            "Unavailable Days", help="Full weekday names (e.g. Monday, Wednesday)"
+            "Unavailable Days",
+            help="Day numbers 1-14 (e.g. 8 for W2 Mon), week-specific (e.g. W2 Mon), or recurring weekdays (e.g. Monday, Wed)",
         ),
         "Allow_Fragmented_Shifts": st.column_config.CheckboxColumn("Allow Fragmented Shifts", default=False),
         "Entire_Roster_Leave": st.column_config.CheckboxColumn("On Leave (Entire Roster)", default=False),
@@ -2041,8 +2085,12 @@ def build_column_config():
             "Secondary Role", options=["None", "ANUM", "RN (In Charge)", "RN", "EN/Learner"]
         ),
         "Secondary_EFT": st.column_config.NumberColumn("Secondary EFT", min_value=0.0, max_value=1.0, step=0.1),
-        "No_AM_DOW": st.column_config.TextColumn("No AM Days", help="Full weekday names"),
-        "No_PM_DOW": st.column_config.TextColumn("No PM Days", help="Full weekday names"),
+        "No_AM_DOW": st.column_config.TextColumn(
+            "No AM Days", help="Day numbers (1-14), week-specific (W2 Mon), or recurring weekdays (Monday)"
+        ),
+        "No_PM_DOW": st.column_config.TextColumn(
+            "No PM Days", help="Day numbers (1-14), week-specific (W2 Mon), or recurring weekdays (Monday)"
+        ),
         "Preferred_Shift": st.column_config.SelectboxColumn(
             "Preferred Shift", options=["None", "AM", "PM", "Night"]
         ),
